@@ -1,6 +1,6 @@
 # Tiferes shop program
 
-The selected hosting route is **Netlify + Supabase**. The migration is prepared for review on `codex/trial-preview`; it is not yet deployed or connected to provider accounts. See [Netlify setup and recovery](deployment/NETLIFY.md). Render and the earlier Cloudflare proposal are on hold. The existing live site is unchanged.
+The selected hosting route is **Netlify + Supabase**. The combined release is prepared on `codex/trial-preview` for the existing Netlify project `tiferes-shop`. See [release notes](deployment/RELEASE-2026-11-04.md) for tested features and remaining account authorizations. Publishing and live connections must be verified separately. See [Netlify setup and recovery](deployment/NETLIFY.md). Render and the earlier Cloudflare proposal are on hold. The existing live site is unchanged.
 
 The responsive RTL app has three areas: customer orders, invoice deliveries, and private staff tasks/chat. Books, tefillin bags, stamps and door plates have separate lists. Customer phone search, editable payment/deposit details, manual order status, pre-unpacking 60 × 30 mm labels, invoice quantities/damage checks and the automatic delivery-to-order chain are implemented.
 
@@ -12,7 +12,7 @@ Requires Node 24. `npm start` runs the existing local SQLite development server;
 
 ## Connections and records
 
-Actual Gmail, SMS, WhatsApp and hosted Erply account integrations are **not connected**. Customer and supplier message text is editable/copyable; notification simulation never sends a real message. Erply access must remain read-only. Chat-plugin installation does not authorize the app's Gmail integration. No payments are charged by payment fields.
+Gmail and read-only Erply integrations are implemented but require the website’s secure account settings and live authorization checks. SMS and WhatsApp sending remain **not connected**. Customer and supplier message text is editable/copyable; notification simulation never sends a real message. Erply access must remain read-only. Chat-plugin installation does not authorize the app's Gmail integration. No payments are charged by payment fields.
 
 No previous Firebase, SQLite or browser-trial data is silently imported or deleted. Keep existing exports before switching versions. Hosted complete backup/restore tooling includes private files; off-site scheduled backups still need a configured destination. Free provider limits and live account checks are described in the Netlify guide. Do not enter real customer data in a public standalone trial.
 

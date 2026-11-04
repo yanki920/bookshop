@@ -41,6 +41,6 @@ export function createErplyClient({env=process.env,fetcher=globalThis.fetch}={})
  }
  return Object.freeze({authenticate,
   searchCustomers:async(term,page)=> (await lookup('getCustomers',term,page)).map(r=>({id:r.customerID,name:r.fullName||r.companyName||[r.firstName,r.lastName].filter(Boolean).join(' '),phone:r.mobile||r.phone||'',email:r.email||''})),
-  searchProducts:async(term,page)=> (await lookup('getProducts',term,page)).map(r=>({id:r.productID,name:r.name,code:r.code||'',barcode:r.code2||''}))
+  searchProducts:async(term,page)=> (await lookup('getProducts',term,page)).map(r=>({id:r.productID,name:r.name,code:r.code||'',barcode:r.code2||'',supplier:r.supplierName||'',description:r.description||'',...(r.price!=null?{price:r.price}:{}),...(r.priceWithVat!=null?{priceWithVat:r.priceWithVat}:{})}))
  });
 }

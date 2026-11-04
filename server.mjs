@@ -80,7 +80,7 @@ if(typeof o.supplier!=='string'||o.supplier.length>200||/[\r\n]/.test(o.supplier
 for(const k of ['phone','email','isbn','notes','location'])if(typeof o[k]!=='string'||o[k].length>4000)throw Error('Invalid '+k);
 if(o.kind==='Customer'&&o.channel==='SMS'&&o.phone&&!/^\+?[\d ()-]{6,30}$/.test(o.phone))throw Error('Please check the phone number.');
 }
-const fields=['customer','book','owner','quantity','kind','channel','payment','supplier','phone','email','isbn','notes','location','productType','custom','neededBy','depositAmount'];
+const fields=['customer','book','owner','quantity','kind','channel','payment','supplier','phone','email','isbn','notes','location','productType','custom','neededBy','neededByJewish','depositAmount'];
 const server=http.createServer(async(req,res)=>{
 const send=(code,value)=>{res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));};
 try{
