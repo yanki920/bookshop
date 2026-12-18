@@ -13,3 +13,60 @@ test('release: Gmail rejects another selected account and encryption settings ar
 const supplier={id:'supplier',name:'Real supplier',email:'orders@supplier.invalid'},placed={...book,id:'order',reference:'TF-1041',status:'ordered',orderedAt:'2026-10-01T00:00:00Z',history:[],version:1},message={id:'mail1',from:'Supplier <orders@supplier.invalid>',subject:'TF-1041 dispatched',text:'Your order has been dispatched.',receivedAt:Date.parse('2026-11-04T10:00:00Z')};
 test('release: email dispatch is source-linked and idempotent, never receives goods',async()=>{const store=new MemoryStore();await store.commit(0,[{collection:'orders',id:placed.id,document:placed},{collection:'suppliers',id:supplier.id,document:supplier}]);const gmail={status:async()=>({accounts:[{email:mail,connected:true}]}),listMessages:async()=>({messages:[{id:message.id}]}),getMessage:async()=>message};assert.equal((await syncSupplierMail({store,gmail})).updated,1);await syncSupplierMail({store,gmail});const saved=await store.get('orders','order');assert.equal(saved.status,'dispatched');assert.equal(saved.history.length,1);assert.equal(saved.history[0].source.mailbox,mail);assert.equal(emailOrderUpdate({...message,subject:'TF-1041 delivered',text:'Delivered'},placed,supplier).action,'note');});
 test('release: other senders, ambiguous codes and negative dispatch statements cannot update status',()=>{assert.equal(emailOrderUpdate({...message,from:'someone@example.invalid'},placed,supplier),null);assert.equal(emailOrderUpdate({...message,subject:'CODE-1 shipped',text:'Shipped CODE-1'},placed,supplier).action,'note');assert.equal(emailOrderUpdate({...message,text:'Your order has not been dispatched'},placed,supplier).action,'note');});
+
+test('Hebrew supplier matching uses complete bag, stamp and plate details, not just a shared name',()=>{
+ const bag={productType:'bag',reference:'TF-210',custom:{bagType:'TBXL',styleCode:'A-17',inscription:'ר׳  יעקב כ״ץ'}};
+ const stamp={productType:'stamp',reference:'TF-211',custom:{number1:'12',number2:'153',inscription:'משפחת כהן'}};
+ const plate={productType:'plate',reference:'TF-212',custom:{styleCode:'Modern Oak',inscription:'משפחת ברק'}};
+ const msg=(text,subject='Supplier update')=>({...message,subject,text});
+ assert.equal(emailOrderUpdate(msg('TBXL • A–17 • ר יַעֲקֹב כ"ץ'),bag,supplier).kind,'product');
+ assert.equal(emailOrderUpdate(msg('TBXL • A–18 • ר יעקב כץ'),bag,supplier),null);
+ assert.equal(emailOrderUpdate(msg('משפחת כהן 112 153'),stamp,supplier),null);
+ assert.equal(emailOrderUpdate(msg('משפחת כּהן: 12, 153'),stamp,supplier).action,'note');
+ assert.equal(emailOrderUpdate(msg('משפחת ברק Modern'),plate,supplier),null);
+ assert.equal(emailOrderUpdate(msg('משפחת ברק Modern Oak'),plate,supplier).action,'note');
+ assert.equal(emailOrderUpdate(msg('TBXL A-17 ר יעקב כץ','TF-999'),bag,supplier),null);
+ assert.equal(emailOrderUpdate(msg('ההזמנה לֹא נִשְׁלְחָה','TF-210'),bag,supplier).action,'note');
+ assert.equal(emailOrderUpdate(msg('ההזמנה נִשְׁלְחָה','TF-210'),bag,supplier).action,'dispatch');
+ assert.equal(emailOrderUpdate(msg('Thanks.\n> Your order shipped','TF-210'),bag,supplier).action,'note');
+});
+test('book title/ISBN provide suggestions and competing orders are not written',async()=>{
+ const one={...placed,id:'one',reference:'TF-201',book:'משנה ברורה',isbn:'9781234567890'};
+ const two={...one,id:'two',reference:'TF-202'};
+ const m={...message,subject:'משנה בְּרוּרָה',text:'978-1-2345-6789-0 is ready'};
+ assert.equal(emailOrderUpdate(m,one,supplier).kind,'product');
+ const store=new MemoryStore();
+ await store.commit(0,[one,two].map(order=>({collection:'orders',id:order.id,document:order})).concat({collection:'suppliers',id:supplier.id,document:supplier}));
+ const gmail={status:async()=>({accounts:[{email:mail,connected:true}]}),listMessages:async()=>({messages:[{id:m.id}]}),getMessage:async()=>m};
+ const result=await syncSupplierMail({store,gmail});
+ assert.equal(result.updated,0);
+ assert.equal(result.review,1);
+ assert.deepEqual(result.reviewOrders,['TF-201','TF-202']);
+ assert.equal((await store.get('orders','one')).history.length,0);
+ assert.equal((await store.get('orders','two')).history.length,0);
+});
+
+test('scheduled supplier scan is off by default and never accesses preview data',async()=>{
+ const {createScheduledSupplierCheck}=await import('../netlify/shop-functions/supplier-mail-check.mjs');
+ const forbidden=()=>assert.fail('disabled schedule must not initialise a store');
+ for(const env of [{CONTEXT:'production'},{CONTEXT:'deploy-preview',BOOKSHOP_SUPPLIER_MAIL_SCHEDULE:'enabled'}]){
+  assert.equal((await createScheduledSupplierCheck({env,makeStore:forbidden})()).status,204);
+ }
+});
+test('opted-in production schedule checks one existing mailbox slot and never seeds',async()=>{
+ const {createScheduledSupplierCheck}=await import('../netlify/shop-functions/supplier-mail-check.mjs');
+ const env={CONTEXT:'production',BOOKSHOP_SUPPLIER_MAIL_SCHEDULE:'enabled',SUPABASE_URL:'https://testing.supabase.co',SUPABASE_SERVICE_ROLE_KEY:'test',GMAIL_CLIENT_ID:'test',GMAIL_CLIENT_SECRET:'test',GMAIL_REDIRECT_URI:'https://shop.example/api/gmail/callback',GMAIL_MAILBOXES:'one@example.invalid,two@example.invalid'};
+ const store={get:async(collection,id)=>{assert.deepEqual([collection,id],['meta','initialized']);return {id};},transaction:async(_,cb)=>cb({put:(collection,id,row)=>{assert.equal(collection,'meta');assert.equal(id,'supplier-mail-scheduled');assert.equal(row.mailboxes,1);}})};
+ const gmail={};
+ const status=await createScheduledSupplierCheck({env,now:()=>2700000,makeStore:()=>store,makeGmail:({mailboxes})=>{assert.deepEqual(mailboxes,['one@example.invalid','two@example.invalid']);return gmail;},run:async(args)=>{assert.equal(args.store,store);assert.equal(args.gmail,gmail);assert.equal(args.slot,3);return {mailboxes:1,emails:0,updated:0,review:0,errors:[]};}})();
+ assert.equal(status.status,204);
+});
+
+test('mail checks rotate bounded supplier queries and preserve manual access',async()=>{
+ const store=new MemoryStore(),calls=[];
+ const batch=Array.from({length:26},(_,i)=>({id:'s-'+i,name:'Supplier '+i,email:'supplier-with-a-long-address-'+i+'@example.invalid'}));
+ await store.commit(0,batch.map(s=>({collection:'suppliers',id:s.id,document:s})));
+ const gmail={status:async()=>({accounts:[{email:mail,connected:true}]}),listMessages:async(e,{query})=>{calls.push(query);assert.ok(query.length<500);return {messages:[]};}};
+ await syncSupplierMail({store,gmail});await syncSupplierMail({store,gmail});
+ assert.notEqual(calls[0],calls[1]);
+});

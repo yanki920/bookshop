@@ -6,6 +6,19 @@ const enc=s=>Buffer.from(s).toString('base64url');
 const safeHeader=value=>{if(typeof value!=='string'||/[\r\n\0]/.test(value))throw new GmailError('Invalid email header.');return value;};
 const address=value=>{safeHeader(value);const found=value.match(/<([^<>]+)>/);const email=(found?found[1]:value).trim();if(!MAIL.test(email))throw new GmailError('Invalid email address.');return email.toLowerCase();};
 function textBody(part){if(part?.mimeType==='text/plain'&&part.body?.data)return Buffer.from(part.body.data,'base64url').toString('utf8');return (part?.parts||[]).map(textBody).filter(Boolean).join('\n');}
+const invoiceTypes=new Set(['application/pdf','image/jpeg','image/png','image/webp']);
+const partKey=p=>String(p.partId??'');
+function invoiceParts(p){
+ if(!p)return [];
+ const size=Number(p.body?.size);
+ return [...(typeof p.filename==='string'&&p.filename.trim()&&/^(?:[0-9]+(?:\.[0-9]+)*)?$/.test(partKey(p))&&invoiceTypes.has(p.mimeType)&&Number.isInteger(size)&&size>0&&size<=4000000?[p]:[]),...(p.parts||[]).flatMap(invoiceParts)];
+}
+function invoiceBytesMatch(type,b){
+ return type==='application/pdf'?b.subarray(0,5).toString('ascii')==='%PDF-':
+ type==='image/png'?b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])):
+ type==='image/jpeg'?b.length>=3&&b[0]===255&&b[1]===216&&b[2]===255:
+ type==='image/webp'&&b.subarray(0,4).toString('ascii')==='RIFF'&&b.subarray(8,12).toString('ascii')==='WEBP';
+}
 export function configStatus(env=process.env){const required=['GMAIL_CLIENT_ID','GMAIL_CLIENT_SECRET','GMAIL_REDIRECT_URI'];return {configured:required.every(k=>!!env[k]),missing:required.filter(k=>!env[k])};}
 
 export function gmailEncryptionKey(env){if(env.GMAIL_TOKEN_ENCRYPTION_KEY){if(!/^[a-f0-9]{64}$/i.test(env.GMAIL_TOKEN_ENCRYPTION_KEY))throw new GmailError('Invalid mailbox encryption setting.',503);return env.GMAIL_TOKEN_ENCRYPTION_KEY;}if(!env.GMAIL_CLIENT_SECRET||!env.GMAIL_CLIENT_ID)throw new GmailError('Google app setup is incomplete.',503);return createHmac('sha256',env.GMAIL_CLIENT_SECRET).update('tiferes-gmail-token-storage-v1:'+env.GMAIL_CLIENT_ID).digest('hex');}
@@ -30,8 +43,20 @@ export function createHostedGmailService({env=process.env,mailboxes=[],store,fet
  async function access(email){ensure();const mailbox=account(email),t=await store.get(mailbox);if(!t)throw new GmailError('Connect this mailbox first.',409);if(t.accessToken&&t.expires>clock()+60000)return t.accessToken;
  if(!refreshing.has(mailbox)){refreshing.set(mailbox,(async()=>{const next=await tokenRequest({grant_type:'refresh_token',refresh_token:t.refreshToken});if(!next.access_token)throw new GmailError('Reconnect this mailbox to Google.',401);await store.set(mailbox,{...t,accessToken:next.access_token,refreshToken:next.refresh_token||t.refreshToken,expires:clock()+Number(next.expires_in||3600)*1000});return next.access_token;})().finally(()=>refreshing.delete(mailbox)));}return refreshing.get(mailbox);}
  async function gmail(email,resource,options={}){const token=await access(email);return json('https://gmail.googleapis.com/gmail/v1/users/me/'+resource,{...options,headers:{Authorization:'Bearer '+token,...(options.headers||{})}});}
- async function message(email,id,{metadataOnly=false}={}){if(!/^[a-zA-Z0-9_-]+$/.test(id))throw new GmailError('Invalid message identifier.');const m=await gmail(email,'messages/'+id+(metadataOnly?'?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=Message-ID&metadataHeaders=References':'?format=full'));const headers=Object.fromEntries((m.payload?.headers||[]).map(h=>[h.name.toLowerCase(),h.value]));return {mailbox:account(email),id:m.id,threadId:m.threadId,subject:headers.subject||'',from:headers.from||'',replyTo:headers['reply-to']||headers.from||'',messageId:headers['message-id']||'',references:headers.references||'',receivedAt:Number(m.internalDate),snippet:m.snippet||'',preview:metadataOnly,text:metadataOnly?'':textBody(m.payload).slice(0,200000)};}
+ async function rawMessage(email,id,metadataOnly=false){if(typeof id!=='string'||!/^[a-zA-Z0-9_-]+$/.test(id))throw new GmailError('Invalid message identifier.');return gmail(email,'messages/'+id+(metadataOnly?'?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=Message-ID&metadataHeaders=References':'?format=full'));}
+ async function message(email,id,{metadataOnly=false}={}){const m=await rawMessage(email,id,metadataOnly);const headers=Object.fromEntries((m.payload?.headers||[]).map(h=>[h.name.toLowerCase(),h.value]));return {mailbox:account(email),id:m.id,threadId:m.threadId,subject:headers.subject||'',from:headers.from||'',replyTo:headers['reply-to']||headers.from||'',messageId:headers['message-id']||'',references:headers.references||'',receivedAt:Number(m.internalDate),snippet:m.snippet||'',preview:metadataOnly,invoiceAttachments:metadataOnly?[]:invoiceParts(m.payload).map(p=>({partId:partKey(p),name:p.filename,mimeType:p.mimeType,size:Number(p.body.size)})),text:metadataOnly?'':textBody(m.payload).slice(0,200000)};}
+ async function invoiceAttachment(email,id,partId){
+  if(typeof partId!=='string'||!/^(?:[0-9]+(?:\.[0-9]+)*)?$/.test(partId))throw new GmailError('Invalid attachment identifier.');
+  const m=await rawMessage(email,id),part=invoiceParts(m.payload).find(p=>partKey(p)===partId);
+  if(!part)throw new GmailError('Invoice attachment not found or unsupported.',404);
+  let data=part.body.data;
+  if(part.body.attachmentId){if(!/^[a-zA-Z0-9_-]+$/.test(part.body.attachmentId))throw new GmailError('Invalid attachment identifier.');data=(await gmail(email,'messages/'+id+'/attachments/'+part.body.attachmentId)).data;}
+  if(typeof data!=='string'||data.length>5333336||!/^[A-Za-z0-9_-]+={0,2}$/.test(data))throw new GmailError('The invoice file was not returned by Gmail.');
+  const bytes=Buffer.from(data,'base64url');
+  if(!bytes.length||bytes.length!==Number(part.body.size)||!invoiceBytesMatch(part.mimeType,bytes))throw new GmailError('The invoice file did not match its reported type or size.');
+  return {name:part.filename,mimeType:part.mimeType,data:enc(bytes)};
+ }
  async function listMessages(email,{query,pageToken}={}){if(typeof query!=='string'||!query.trim()||query.length>500)throw new GmailError('Enter a supplier name, address or order reference.');const q=new URLSearchParams({q:query,maxResults:'5',...(pageToken?{pageToken}: {})});const list=await gmail(email,'messages?'+q);return {mailbox:account(email),messages:list.messages||[],nextPageToken:list.nextPageToken||null};}
  async function createReplyDraft(email,{messageId,body}){if(typeof body!=='string'||!body.trim()||body.length>50000)throw new GmailError('Enter a reply of 1–50,000 characters.');const original=await message(email,messageId);const to=address(original.replyTo);const subject=safeHeader(/^re:/i.test(original.subject)?original.subject:'Re: '+original.subject);const headers=['From: '+account(email),'To: '+to,'Subject: =?UTF-8?B?'+Buffer.from(subject).toString('base64')+'?=','MIME-Version: 1.0','Content-Type: text/plain; charset=UTF-8','Content-Transfer-Encoding: base64'];if(original.messageId){headers.push('In-Reply-To: '+safeHeader(original.messageId),'References: '+safeHeader((original.references+' '+original.messageId).trim()));}const encoded=Buffer.from(body).toString('base64').match(/.{1,76}/g).join('\r\n');const raw=enc(headers.join('\r\n')+'\r\n\r\n'+encoded+'\r\n');const draft=await gmail(email,'drafts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:{raw,threadId:original.threadId}})});return {mailbox:account(email),draftId:draft.id,sent:false};}
- return Object.freeze({status,authorizationUrl,completeAuthorization,listMessages,getMessage:message,createReplyDraft});
+ return Object.freeze({status,authorizationUrl,completeAuthorization,listMessages,getMessage:message,invoiceAttachment,createReplyDraft});
 }
