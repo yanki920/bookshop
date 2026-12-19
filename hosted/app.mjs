@@ -40,6 +40,19 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  if(path==='/api/auth/logout'&&request.method==='POST'){const token=cookies(request).bookshop_session;if(token)await store.transaction([],tx=>tx.delete('sessions',hash(token)));return json({signedOut:true},200,{'Set-Cookie':cookie('bookshop_session','',0,request)});}
  if(path==='/api/auth/users'){if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);if(request.method==='GET')return json((await store.list('profiles')).map(publicProfile));const input=await request.json();if(!input.id&&input.pin!==undefined)input.id='worker-'+randomUUID().slice(0,8);let profile=await makeProfile(input.pin!==undefined?{...input,password:randomBytes(24).toString('hex')}:input);if(input.pin!==undefined)profile=await withPin(profile,input.pin);await store.transaction(['profiles','team'],tx=>{if(tx.get('profiles',profile.id))throw new HostedError('That username already exists.',409);tx.put('profiles',profile.id,profile);const state=tx.get('team','workspace');state.workers.push({id:profile.id,name:profile.name,role:profile.role});state.version++;tx.put('team','workspace',state);});return json(publicProfile(profile),201);}
  if(path==='/api/state'&&request.method==='GET'){const after=Number(url.searchParams.get('since')??-1);if(!Number.isSafeInteger(after)||after< -1)throw new HostedError('Invalid update cursor.');return json(await store.changes(after));}
+ if(path==='/api/textmagic/check' && request.method==='GET'){
+   if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);
+   const username=env.TEXTMAGIC_USERNAME?.trim(), key=env.TEXTMAGIC_API_KEY?.trim();
+   if(!username||!key)throw new HostedError('Textmagic credentials are not configured.',503);
+   const response=await fetch('https://rest.textmagic.com/api/v2/user',{
+     headers:{'X-TM-Username':username,'X-TM-Key':key,Accept:'application/json'},
+     redirect:'error',signal:AbortSignal.timeout(10000)
+   });
+   if(!response.ok)throw new HostedError('Textmagic account check failed (HTTP '+response.status+').',502);
+   const account=await response.json();
+   if(!account.id)throw new HostedError('Textmagic returned no account ID.',502);
+   return json({connected:true,check:'account',smsSent:false});
+ }
  if(path.startsWith('/api/erply/')){
  const ready=erplyConfiguration(env).configured;if(path==='/api/erply/status'&&request.method==='GET')return json({configured:ready,readOnly:true});if(!ready)throw new HostedError('Erply is not connected on this website. Add the Erply settings in Netlify.',503);erply??=createErplyClient({env,fetcher:erplyFetcher});try{if(path==='/api/erply/check'&&request.method==='POST')return json({...await erply.authenticate(),readOnly:true});if(request.method==='GET'&&['/api/erply/customers','/api/erply/products'].includes(path)){const term=url.searchParams.get('q')||'';if(term.trim().length<3)throw new HostedError('Type at least 3 characters.');return json(path.endsWith('/customers')?await erply.searchCustomers(term):await erply.searchProducts(term));}throw new HostedError('Not found.',404);}catch(error){if(error instanceof ErplyError)throw new HostedError(error.message,502);throw error;}}
  if(path==='/api/order-workers')return json((await store.get('team','workspace')).workers.map(({id,name})=>({id,name})));
