@@ -67,12 +67,23 @@ function customerMessagingUrl(channel, recipient, message) {
   if (channel === 'SMS') return 'sms:' + phone + '?body=' + body;
   return '';
 }
-function customerMessage(o,channel){document.querySelectorAll('[data-customer-channel]').forEach(button=>{const chosen=button.dataset.customerChannel===channel;button.className=chosen?'primary':'secondary';button.setAttribute('aria-pressed',String(chosen));});const ready=['received','notified'].includes(o.status),message=ready?`Hello, your order ${o.reference} (${o.book}) is ready for collection at ${o.location||'the shop'}. Thank you!`:`Hello, an update on your order ${o.reference} (${o.book}): ${DeliveryChain.stage(o).text.replace(' · Manual','')}. Thank you!`;$('#detail-work').innerHTML=`<section class="card" id="customer-message"><h3>${esc(channel)} to customer</h3><p class="hint">${channel==='Email'?'Copy this draft into your email app.':'Review the number and message, then press Send in your messaging app. Use +country code for international numbers.'}</p><label class="field-label">${channel==='Email'?'Customer email':'Customer phone number'}<input class="note-input" name="recipient" type="${channel==='Email'?'email':'tel'}" dir="ltr" value="${esc(channel==='Email'?o.email||'':o.phone||'')}" placeholder="${channel==='Email'?'Enter customer email':'Enter customer phone number'}"></label>${channel==='Email'?`<label class="field-label">Subject<input class="note-input" id="customer-message-subject" dir="auto" value="${esc('Your order '+o.reference)}"></label>`:''}<label class="field-label">Message<textarea class="note-input" id="customer-message-body" rows="5" dir="auto">${esc(message)}</textarea></label><button class="primary" id="copy-customer-message">Copy message</button>${channel==='Email'?'':'<button class="primary" id="open-customer-message">Open '+(channel==='SMS'?'text message':'WhatsApp')+'</button><p role="alert" id="customer-contact-error"></p>'}</section>`;const openMessage=$('#open-customer-message');
-if(openMessage)openMessage.onclick=()=>{
+function customerMessage(o,channel){const directSms=hostedStorage&&channel==='SMS';document.querySelectorAll('[data-customer-channel]').forEach(button=>{const chosen=button.dataset.customerChannel===channel;button.className=chosen?'primary':'secondary';button.setAttribute('aria-pressed',String(chosen));});const ready=['received','notified'].includes(o.status),message=ready?`Hello, your order ${o.reference} (${o.book}) is ready for collection at ${o.location||'the shop'}. Thank you!`:`Hello, an update on your order ${o.reference} (${o.book}): ${DeliveryChain.stage(o).text.replace(' · Manual','')}. Thank you!`;$('#detail-work').innerHTML=`<section class="card" id="customer-message"><h3>${esc(channel)} to customer</h3><p class="hint">${channel==='Email'?'Copy this draft into your email app.':directSms?'Review the recipient and message. Press Verzenden to send one SMS via Textmagic.':'Review the number and message, then press Send in your messaging app. Use +country code for international numbers.'}</p><label class="field-label">${channel==='Email'?'Customer email':'Customer phone number'}<input class="note-input" name="recipient" type="${channel==='Email'?'email':'tel'}" dir="ltr" value="${esc(channel==='Email'?o.email||'':o.phone||'')}" placeholder="${channel==='Email'?'Enter customer email':'Enter customer phone number'}"></label>${channel==='Email'?`<label class="field-label">Subject<input class="note-input" id="customer-message-subject" dir="auto" value="${esc('Your order '+o.reference)}"></label>`:''}<label class="field-label">Message<textarea class="note-input" id="customer-message-body" rows="5" dir="auto">${esc(message)}</textarea></label><button class="primary" id="copy-customer-message">Copy message</button>${channel==='Email'?'':'<button class="primary" id="open-customer-message">'+(directSms?'Verzenden via Textmagic':channel==='SMS'?'Open text message':'Open WhatsApp')+'</button><p role="alert" id="customer-contact-error"></p>'}</section>`;const openMessage=$('#open-customer-message');
+if(openMessage)openMessage.onclick=async()=>{
   const url=customerMessagingUrl(channel,$('#customer-message [name="recipient"]').value,$('#customer-message-body').value);
   const error=$('#customer-contact-error');
   if(!url){error.textContent='Enter a valid phone number and a message. For example, use +32 followed by the number without its leading zero.';return;}
   error.textContent='';
+  if(directSms){
+    const text=$('#customer-message-body').value;
+    if(text.length>918){error.textContent='Use up to 918 characters.';return;}
+    openMessage.disabled=true;
+    const requestId=openMessage.dataset.requestId ||= crypto.randomUUID();
+    try{
+      await api('/api/textmagic/send',{orderId:o.id,recipient:url.slice(4,url.indexOf('?')),text,requestId});
+      error.textContent='Accepted by Textmagic for sending.';
+    }catch(problem){error.textContent=problem.message;openMessage.disabled=false;}
+    return;
+  }
   if(channel==='WhatsApp')window.open(url,'_blank','noopener,noreferrer');
   else window.location.href=url;
 };
