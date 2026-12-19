@@ -32,7 +32,7 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  await initialize();
  if(path==='/api/shop/logout'&&request.method==='POST')return json({signedOut:true},200,{'Set-Cookie':cookie('bookshop_shop','',0,request)});
  let actor=null;
- if(path.startsWith('/api/auth')||path.startsWith('/api/team')||path.startsWith('/api/gmail')||path.startsWith('/api/files')||path.startsWith('/api/uploads'))actor=await identity(request,store);
+ if(path.startsWith('/api/auth')||path.startsWith('/api/team')||path.startsWith('/api/gmail')||path.startsWith('/api/textmagic/')||path.startsWith('/api/files')||path.startsWith('/api/uploads'))actor=await identity(request,store);
  if(path==='/api/auth/people'&&request.method==='GET')return json((await store.list('profiles')).map(p=>({id:p.id,name:p.name,pinEnabled:!!p.pinHash})));
  const pinRoute=path.match(/^\/api\/auth\/users\/([a-z0-9_-]+)\/pin$/);if(pinRoute&&request.method==='POST'){if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);const input=await request.json(),existing=need(await store.get('profiles',pinRoute[1])),updated=await withPin(existing,input.pin);await store.transaction(['profiles','sessions'],tx=>{const current=need(tx.get('profiles',existing.id));tx.put('profiles',existing.id,{...current,pinSalt:updated.pinSalt,pinHash:updated.pinHash});for(const session of tx.list('sessions'))if(session.userId===existing.id)tx.delete('sessions',session.id);});return json(publicProfile(updated));}
  if(path==='/api/auth/status')return json({user:actor,needsSetup:false,demo:false,storage:'supabase'});
