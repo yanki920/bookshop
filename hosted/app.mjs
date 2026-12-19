@@ -14,7 +14,7 @@ import {startUpload,finishUpload,canRead,validateFileReferences} from './files.m
 const now=()=>new Date().toISOString();
 const json=(value,status=200,headers={})=>new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...headers}});
 const need=(value,message='Record not found.')=>{if(!value)throw new HostedError(message,404);return value;};
-export function createHostedApp({env=process.env,store:providedStore,erplyFetcher=fetch,gmailFetcher=fetch}={}){
+export function createHostedApp({env=process.env,store:providedStore,erplyFetcher=fetch,gmailFetcher=fetch,textmagicFetcher=fetch}={}){
  let store=providedStore,initializing,erply,gmail;
  const configured=()=>!!(env.SUPABASE_URL&&env.SUPABASE_SERVICE_ROLE_KEY&&env.BOOKSHOP_ACCESS_PASSWORD?.length>=12&&env.BOOKSHOP_OWNER_PASSWORD?.length>=10&&env.BOOKSHOP_ACCESS_PASSWORD!==env.BOOKSHOP_OWNER_PASSWORD);
  async function initialize(){if(!store)store=new SupabaseStore({url:env.SUPABASE_URL,key:env.SUPABASE_SERVICE_ROLE_KEY});if(!initializing)initializing=(async()=>{if(await store.get('meta','initialized')){if(!await store.get('meta','removed-example-suppliers'))await store.transaction(['suppliers','meta'],tx=>{for(const supplier of tx.list('suppliers'))if(Catalog.isPresetSupplier(supplier))tx.delete('suppliers',supplier.id);tx.put('meta','removed-example-suppliers',{id:'removed-example-suppliers',at:now()});});return;}const profile=await makeProfile({id:'manager',name:env.BOOKSHOP_OWNER_NAME||'Shop owner',password:env.BOOKSHOP_OWNER_PASSWORD},true);await store.transaction(['meta','profiles','team','suppliers'],tx=>{if(tx.get('meta','initialized'))return;if(tx.list('profiles').length||tx.list('team').length)throw new HostedError('The database already has shop records. Contact the owner before setup.',503);tx.put('profiles','manager',profile);tx.put('team','workspace',{version:1,workers:[{id:'manager',name:profile.name,role:'manager'}],tasks:[],messages:[],seen:{},activity:[]});for(const supplier of Catalog.supplierSeed())tx.put('suppliers',supplier.id,supplier);tx.put('meta','initialized',{id:'initialized',createdAt:now()});});})().catch(err=>{initializing=null;throw err;});return initializing;}
@@ -40,6 +40,44 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  if(path==='/api/auth/logout'&&request.method==='POST'){const token=cookies(request).bookshop_session;if(token)await store.transaction([],tx=>tx.delete('sessions',hash(token)));return json({signedOut:true},200,{'Set-Cookie':cookie('bookshop_session','',0,request)});}
  if(path==='/api/auth/users'){if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);if(request.method==='GET')return json((await store.list('profiles')).map(publicProfile));const input=await request.json();if(!input.id&&input.pin!==undefined)input.id='worker-'+randomUUID().slice(0,8);let profile=await makeProfile(input.pin!==undefined?{...input,password:randomBytes(24).toString('hex')}:input);if(input.pin!==undefined)profile=await withPin(profile,input.pin);await store.transaction(['profiles','team'],tx=>{if(tx.get('profiles',profile.id))throw new HostedError('That username already exists.',409);tx.put('profiles',profile.id,profile);const state=tx.get('team','workspace');state.workers.push({id:profile.id,name:profile.name,role:profile.role});state.version++;tx.put('team','workspace',state);});return json(publicProfile(profile),201);}
  if(path==='/api/state'&&request.method==='GET'){const after=Number(url.searchParams.get('since')??-1);if(!Number.isSafeInteger(after)||after< -1)throw new HostedError('Invalid update cursor.');return json(await store.changes(after));}
+ if(path==='/api/textmagic/send' && request.method==='POST'){
+   if(actor?.role!=='manager')throw new HostedError('Sign in as shop manager to send SMS.',403);
+   const username=env.TEXTMAGIC_USERNAME?.trim(), key=env.TEXTMAGIC_API_KEY?.trim();
+   if(!username||!key)throw new HostedError('Textmagic is not configured.',503);
+   const {orderId,recipient,text,requestId}=await request.json();
+   if(typeof orderId!=='string'||!/^[-\w]{1,100}$/.test(orderId)||typeof recipient!=='string'||!/^\+[1-9]\d{7,14}$/.test(recipient)||
+      typeof text!=='string'||!text.trim()||text.length>918||typeof requestId!=='string'||!/^[a-f0-9-]{36}$/i.test(requestId))
+     throw new HostedError('Check the phone number and enter a message of up to 918 characters.',400);
+   const order=await store.get('orders',orderId);
+   if(order?.kind!=='Customer')throw new HostedError('Customer order not found.',404);
+   const id='sms-'+requestId;
+   const fingerprint=hash(JSON.stringify([orderId,recipient,text]));
+   const prior=await store.transaction(['meta'],tx=>{
+     const existing=tx.get('meta',id);
+     if(existing)return existing;
+     tx.put('meta',id,{id,fingerprint,at:now(),state:'pending'});
+     return null;
+   },{meta:[id]});
+   if(prior){
+     if(prior.fingerprint===fingerprint&&prior.state==='accepted')return json({accepted:true});
+     throw new HostedError('This submission was already attempted. Check Textmagic before sending again.',409);
+   }
+   let result;
+   try{
+     const response=await textmagicFetcher('https://rest.textmagic.com/api/v2/messages',{
+       method:'POST',headers:{'X-TM-Username':username,'X-TM-Key':key,Accept:'application/json'},
+       body:new URLSearchParams({phones:recipient.slice(1),text}),redirect:'error',signal:AbortSignal.timeout(12000)
+     });
+     if(!response.ok)throw new HostedError('Textmagic returned HTTP '+response.status+'. Check your Textmagic account.',502);
+     result=await response.json();
+     if(!result.id)throw Error();
+   }catch(error){
+     if(error instanceof HostedError)throw error;
+     throw new HostedError('Submission status unknown. Check Textmagic before sending again.',502);
+   }
+   await store.transaction(['meta'],tx=>{tx.put('meta',id,{id,fingerprint,at:now(),state:'accepted',providerId:String(result.id)});},{meta:[id]});
+   return json({accepted:true});
+ }
  if(path==='/api/textmagic/check' && request.method==='GET'){
    if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);
    const username=env.TEXTMAGIC_USERNAME?.trim(), key=env.TEXTMAGIC_API_KEY?.trim();
