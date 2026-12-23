@@ -1,4 +1,6 @@
 import {deliveryReader} from './delivery-reader.mjs';
+import {compareDeliveries,createDeliveryScan} from './delivery-suggestions.mjs';
+import {readDeliveryScan} from './delivery-scan-cache.mjs';
 import {syncSupplierMail} from './mail-sync.mjs';
 import {createHostedGmailService,HostedGmailStore,gmailEncryptionKey,configStatus as gmailConfiguration,GmailError} from './gmail.mjs';
 import {configurationStatus as erplyConfiguration,createErplyClient,ErplyError} from '../integrations/erply.mjs';
@@ -17,6 +19,7 @@ const json=(value,status=200,headers={})=>new Response(JSON.stringify(value),{st
 const need=(value,message='Record not found.')=>{if(!value)throw new HostedError(message,404);return value;};
 export function createHostedApp({env=process.env,store:providedStore,erplyFetcher=fetch,gmailFetcher=fetch,textmagicFetcher=fetch}={}){
  let store=providedStore,initializing,erply,gmail;
+ const currentDeliveryScan=createDeliveryScan();
  const configured=()=>!!(env.SUPABASE_URL&&env.SUPABASE_SERVICE_ROLE_KEY&&env.BOOKSHOP_ACCESS_PASSWORD?.length>=12&&env.BOOKSHOP_OWNER_PASSWORD?.length>=10&&env.BOOKSHOP_ACCESS_PASSWORD!==env.BOOKSHOP_OWNER_PASSWORD);
  const getStore=()=>store??=new SupabaseStore({url:env.SUPABASE_URL,key:env.SUPABASE_SERVICE_ROLE_KEY});
  async function initialize(){getStore();if(!initializing)initializing=(async()=>{if(await store.get('meta','initialized')){if(!await store.get('meta','removed-example-suppliers'))await store.transaction(['suppliers','meta'],tx=>{for(const supplier of tx.list('suppliers'))if(Catalog.isPresetSupplier(supplier))tx.delete('suppliers',supplier.id);tx.put('meta','removed-example-suppliers',{id:'removed-example-suppliers',at:now()});});return;}const profile=await makeProfile({id:'manager',name:env.BOOKSHOP_OWNER_NAME||'Shop owner',password:env.BOOKSHOP_OWNER_PASSWORD},true);await store.transaction(['meta','profiles','team','suppliers'],tx=>{if(tx.get('meta','initialized'))return;if(tx.list('profiles').length||tx.list('team').length)throw new HostedError('The database already has shop records. Contact the owner before setup.',503);tx.put('profiles','manager',profile);tx.put('team','workspace',{version:1,workers:[{id:'manager',name:profile.name,role:'manager'}],tasks:[],messages:[],seen:{},activity:[]});for(const supplier of Catalog.supplierSeed())tx.put('suppliers',supplier.id,supplier);tx.put('meta','initialized',{id:'initialized',createdAt:now()});});})().catch(err=>{initializing=null;throw err;});return initializing;}
@@ -37,7 +40,7 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  await initialize();
  if(path==='/api/shop/logout'&&request.method==='POST')return json({signedOut:true},200,{'Set-Cookie':cookie('bookshop_shop','',0,request)});
  let actor=null;
- if(path.startsWith('/api/auth')||path.startsWith('/api/team')||path.startsWith('/api/gmail')||path.startsWith('/api/textmagic/')||path.startsWith('/api/files')||path.startsWith('/api/uploads'))actor=await identity(request,store);
+ if(path.startsWith('/api/auth')||path.startsWith('/api/team')||path.startsWith('/api/gmail')||path==='/api/delivery-suggestions'||path.startsWith('/api/textmagic/')||path.startsWith('/api/files')||path.startsWith('/api/uploads'))actor=await identity(request,store);
  if(path==='/api/auth/people'&&request.method==='GET')return json((await store.list('profiles')).map(p=>({id:p.id,name:p.name,pinEnabled:!!p.pinHash})));
  const pinRoute=path.match(/^\/api\/auth\/users\/([a-z0-9_-]+)\/pin$/);if(pinRoute&&request.method==='POST'){if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);const input=await request.json(),existing=need(await store.get('profiles',pinRoute[1])),updated=await withPin(existing,input.pin);await store.transaction(['profiles','sessions'],tx=>{const current=need(tx.get('profiles',existing.id));tx.put('profiles',existing.id,{...current,pinSalt:updated.pinSalt,pinHash:updated.pinHash});for(const session of tx.list('sessions'))if(session.userId===existing.id)tx.delete('sessions',session.id);});return json(publicProfile(updated));}
  if(path==='/api/auth/status')return json({user:actor,needsSetup:false,demo:false,storage:'supabase'});
@@ -102,12 +105,20 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  if(path==='/api/uploads'&&request.method==='POST')return json(await startUpload(await request.json(),actor,store),201);
  const completed=path.match(/^\/api\/uploads\/([a-f0-9-]{36})\/complete$/);if(completed&&request.method==='POST')return json(await finishUpload(completed[1],actor,store));
  const fileMatch=path.match(/^\/api\/files\/([a-f0-9-]{36})$/);if(fileMatch&&request.method==='GET'){const file=need(await store.get('files',fileMatch[1]),'File not found.');if(!file.ready||!await canRead(file,actor,store))throw new HostedError('File unavailable.',403);const remote=await store.readFile(file.id);return new Response(remote.body,{headers:{'Content-Type':file.type,'X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'",'Cache-Control':'private, no-store','Content-Disposition':(file.type==='application/pdf'?'attachment':'inline')+`; filename="${file.name.replace(/[^a-zA-Z0-9._-]/g,'_')}"`}});}
- if(path.startsWith('/api/gmail')){
+ if(path.startsWith('/api/gmail')||path==='/api/delivery-suggestions'){
  if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);
  const mailboxes=String(env.GMAIL_MAILBOXES||'info@tiferesjudaica.eu,yossi@tiferesjudaica.eu,books@tiferesjudaica.eu,tiferesjudaica@gmail.com').split(',').map(x=>x.trim()).filter(Boolean);
  if(!gmailConfiguration(env).configured){if(path==='/api/gmail/status')return json({configured:false,accounts:mailboxes.map(email=>({email,connected:false})),automaticSending:false});throw new HostedError('Google app authorization is not configured on this website yet.',503);}
  gmail??=createHostedGmailService({env,mailboxes,store:new HostedGmailStore(store,gmailEncryptionKey(env)),fetcher:gmailFetcher});
- try{if(path==='/api/gmail/sync'&&request.method==='POST')return json(await syncSupplierMail({store,gmail}));if(path==='/api/gmail/status'&&request.method==='GET'){const scheduled=env.CONTEXT==='production'&&env.BOOKSHOP_SUPPLIER_MAIL_SCHEDULE==='enabled',last=scheduled?await store.get('meta','supplier-mail-scheduled'):null;return json({...await gmail.status(),scheduled,lastScheduledCheck:last?.checkedAt||null,lastScheduledErrors:last?.errors??null});}
+ try{
+ if(path==='/api/delivery-suggestions'){
+   if(request.method!=='GET')throw new HostedError('Read-only endpoint.',405);
+   if(!(await gmail.status()).accounts.some(a=>a.email==='tiferesjudaica@gmail.com'&&a.connected))throw new HostedError('Connect tiferesjudaica@gmail.com in the shop mailbox settings.',409);
+   const snapshot=await readDeliveryScan(store);
+   const scan=snapshot||await currentDeliveryScan(gmail);
+   return json(compareDeliveries(scan,await store.list('orders')));
+ }
+ if(path==='/api/gmail/sync'&&request.method==='POST')return json(await syncSupplierMail({store,gmail}));if(path==='/api/gmail/status'&&request.method==='GET'){const scheduled=env.CONTEXT==='production'&&env.BOOKSHOP_SUPPLIER_MAIL_SCHEDULE==='enabled',last=scheduled?await store.get('meta','supplier-mail-scheduled'):null;return json({...await gmail.status(),scheduled,lastScheduledCheck:last?.checkedAt||null,lastScheduledErrors:last?.errors??null});}
  if(path==='/api/gmail/connect'&&request.method==='GET')return json({url:await gmail.authorizationUrl(url.searchParams.get('email'))});
  if(path==='/api/gmail/callback'&&request.method==='GET'){await gmail.completeAuthorization(Object.fromEntries(url.searchParams));return new Response(null,{status:303,headers:{Location:'/#inbox','Cache-Control':'no-store'}});}
  if(path==='/api/gmail/messages'&&['GET','POST'].includes(request.method)){const search=request.method==='POST'?await request.json():Object.fromEntries(url.searchParams);const email=search.email,result=await gmail.listMessages(email,{query:search.query,pageToken:search.pageToken});const messages=await Promise.all(result.messages.slice(0,5).map(message=>gmail.getMessage(email,message.id,{metadataOnly:true})));return json({...result,messages});}

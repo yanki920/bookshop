@@ -44,6 +44,20 @@ export function createHostedGmailService({env=process.env,mailboxes=[],store,fet
  if(!refreshing.has(mailbox)){refreshing.set(mailbox,(async()=>{const next=await tokenRequest({grant_type:'refresh_token',refresh_token:t.refreshToken});if(!next.access_token)throw new GmailError('Reconnect this mailbox to Google.',401);await store.set(mailbox,{...t,accessToken:next.access_token,refreshToken:next.refresh_token||t.refreshToken,expires:clock()+Number(next.expires_in||3600)*1000});return next.access_token;})().finally(()=>refreshing.delete(mailbox)));}return refreshing.get(mailbox);}
  async function gmail(email,resource,options={}){const token=await access(email);return json('https://gmail.googleapis.com/gmail/v1/users/me/'+resource,{...options,headers:{Authorization:'Bearer '+token,...(options.headers||{})}});}
  async function rawMessage(email,id,metadataOnly=false){if(typeof id!=='string'||!/^[a-zA-Z0-9_-]+$/.test(id))throw new GmailError('Invalid message identifier.');return gmail(email,'messages/'+id+(metadataOnly?'?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=Message-ID&metadataHeaders=References':'?format=full'));}
+ async function deliveryMessage(email,id) {
+  const m=await rawMessage(email,id);
+  const headers=Object.fromEntries((m.payload?.headers||[]).map(h=>[h.name.toLowerCase(),h.value]));
+  const parts=[m.payload], bodies={text:'',html:''};
+  while(parts.length){
+   const part=parts.pop();
+   if(!part||part.filename||part.mimeType==='message/rfc822')continue;
+   const field={'text/plain':'text','text/html':'html'}[part.mimeType];
+   if(field&&!bodies[field]&&part.body?.data&&part.body.data.length<=1400000)
+    bodies[field]=Buffer.from(part.body.data,'base64url').toString('utf8');
+   if(part.parts)parts.push(...part.parts);
+  }
+  return {...bodies,from:headers.from,subject:headers.subject,receivedAt:Number(m.internalDate)};
+ }
  async function message(email,id,{metadataOnly=false}={}){const m=await rawMessage(email,id,metadataOnly);const headers=Object.fromEntries((m.payload?.headers||[]).map(h=>[h.name.toLowerCase(),h.value]));return {mailbox:account(email),id:m.id,threadId:m.threadId,subject:headers.subject||'',from:headers.from||'',replyTo:headers['reply-to']||headers.from||'',messageId:headers['message-id']||'',references:headers.references||'',receivedAt:Number(m.internalDate),snippet:m.snippet||'',preview:metadataOnly,invoiceAttachments:metadataOnly?[]:invoiceParts(m.payload).map(p=>({partId:partKey(p),name:p.filename,mimeType:p.mimeType,size:Number(p.body.size)})),text:metadataOnly?'':textBody(m.payload).slice(0,200000)};}
  async function invoiceAttachment(email,id,partId){
   if(typeof partId!=='string'||!/^(?:[0-9]+(?:\.[0-9]+)*)?$/.test(partId))throw new GmailError('Invalid attachment identifier.');
@@ -58,5 +72,5 @@ export function createHostedGmailService({env=process.env,mailboxes=[],store,fet
  }
  async function listMessages(email,{query,pageToken}={}){if(typeof query!=='string'||!query.trim()||query.length>500)throw new GmailError('Enter a supplier name, address or order reference.');const q=new URLSearchParams({q:query,maxResults:'5',...(pageToken?{pageToken}: {})});const list=await gmail(email,'messages?'+q);return {mailbox:account(email),messages:list.messages||[],nextPageToken:list.nextPageToken||null};}
  async function createReplyDraft(email,{messageId,body}){if(typeof body!=='string'||!body.trim()||body.length>50000)throw new GmailError('Enter a reply of 1–50,000 characters.');const original=await message(email,messageId);const to=address(original.replyTo);const subject=safeHeader(/^re:/i.test(original.subject)?original.subject:'Re: '+original.subject);const headers=['From: '+account(email),'To: '+to,'Subject: =?UTF-8?B?'+Buffer.from(subject).toString('base64')+'?=','MIME-Version: 1.0','Content-Type: text/plain; charset=UTF-8','Content-Transfer-Encoding: base64'];if(original.messageId){headers.push('In-Reply-To: '+safeHeader(original.messageId),'References: '+safeHeader((original.references+' '+original.messageId).trim()));}const encoded=Buffer.from(body).toString('base64').match(/.{1,76}/g).join('\r\n');const raw=enc(headers.join('\r\n')+'\r\n\r\n'+encoded+'\r\n');const draft=await gmail(email,'drafts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:{raw,threadId:original.threadId}})});return {mailbox:account(email),draftId:draft.id,sent:false};}
- return Object.freeze({status,authorizationUrl,completeAuthorization,listMessages,getMessage:message,invoiceAttachment,createReplyDraft});
+ return Object.freeze({status,authorizationUrl,completeAuthorization,listMessages,getMessage:message,getDeliveryMessage:deliveryMessage,invoiceAttachment,createReplyDraft});
 }

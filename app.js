@@ -36,6 +36,97 @@ function followCard(){const list=listOrders().filter(o=>active(o)&&alertFor(o)).
 function supplierCard(){const names=listSuppliers();return `<div class="card"><div class="card-heading"><h3>Your supplier desk</h3><button type="button" data-add-supplier-list>Add supplier</button><button data-go="deliveries">Delivery desk ↗</button></div>${names.map(n=>{const nopen=listOrders().filter(o=>active(o)&&o.supplier===n).length;return `<div class="supplier-row"><span class="supplier-mark">${n[0]}</span><div>${n}<small>${productViews[view]==='book'?(n==='Sifrei'?'Israel · fallback supplier':'Book supplier'):esc(CustomOrders.types[productViews[view]])}</small></div><b>${nopen} open orders</b></div><progress class="bar" max="100" value="${Math.max(8,nopen/Math.max(1,listOrders().filter(active).length)*100)}"></progress>`;}).join('')}</div>`;}
 function renderOrders(){const tabs=[['all','All orders'],['attention','Needs action'],['new','To order'],['ready','Ready for collection'],['collected','Completed']];const rows=filtered();$('#content').innerHTML=`<section class="panel"><div class="tabs">${tabs.map(([id,name])=>`<button data-tab="${id}" class="${tab===id?'active':''}">${name}<b>${listOrders().filter(o=>id==='all'||(id==='ready'?['received','notified'].includes(o.status):id==='attention'?needsOrderAction(o):o.status===id)).length}</b></button>`).join('')}</div><div class="toolbar"><label class="search"><span>⌕</span><input id="search" placeholder="Search by phone number, customer or book…" aria-label="Search orders" value="${esc(query)}"></label><select id="supplier-filter" aria-label="Filter supplier"><option value="">All suppliers</option>${listSuppliers().map(n=>`<option ${supplier===n?'selected':''}>${esc(n)}</option>`).join('')}</select><select id="payment-filter" aria-label="Filter payment"><option value="">All payments</option>${['Paid','Deposit','Unpaid'].map(n=>`<option ${payment===n?'selected':''}>${n}</option>`).join('')}</select><details class="order-tools"><summary>More options</summary><div><button class="secondary" id="supplier-excel">Supplier Excel order list</button><button class="secondary" id="export">Backup export</button></div></details></div>${selected.size?`<div class="bulk-bar"><span>${selected.size} selected</span><button class="secondary" id="print-selected">Print labels</button><button class="primary" id="notify-selected">Try batch notification</button></div>`:''}${table(rows)}<div class="table-foot"><span>Showing ${rows.length} of ${listOrders().length} orders</span><span>Click an order to see its full story →</span></div></section>`;bindTable(rows);$('#supplier-excel').onclick=openSupplierExport;attachSupplierAdders($('#content'));document.querySelectorAll('[data-add-supplier-list]').forEach(b=>b.onclick=()=>addSupplierDialog(()=>renderOrders()));bindSuggestions($('#search'),'order',o=>{query=o.reference;renderOrders();showDetail(o.id);});if(view==='orders')bookTextDirection($('#content'));}
 function renderDeliveries(){renderInvoiceDesk();}
+
+let deliverySuggestions = null;
+let deliverySuggestionError = '';
+let deliverySuggestionRequest = null;
+let nextDeliverySuggestionCheck = 0;
+let selectedDeliveryDay = '';
+
+function suggestionsTable(items, heading) {
+  if (!items.length) return '';
+  const rows = items.map(item => {
+    const mailedTitle = item.deliveredTitle && item.deliveredTitle !== item.title
+      ? '<span class="subtext">Delivery email: ' + esc(item.deliveredTitle) + '</span>' : '';
+    const matchReason = item.confidence === 'possible' && item.reason
+      ? '<span class="subtext">' + esc(item.reason) + '</span>' : '';
+    return '<tr><td>' + esc(item.reference) + '</td><td>' + esc(item.title) + mailedTitle + matchReason +
+      '</td><td>' + esc(item.supplierOrder) + '</td><td>' + esc(item.quantity) + ' / ' + esc(item.orderedQuantity) +
+      '</td><td>' + esc(labels[item.status] || item.status) + '</td></tr>';
+  });
+  return '<h3>' + heading + '</h3><div class="table-wrap"><table><thead><tr>' +
+    '<th>Shop order</th><th>Title</th><th>Lehmanns order</th><th>Delivered / ordered</th><th>Shop status</th>' +
+    '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
+}
+
+function paintDeliverySuggestions() {
+  const panel = $('#delivery-suggestions');
+  if (!panel) return;
+  if (!panel.querySelector('.suggestion-results')) {
+    panel.innerHTML = '<h2>Lehmanns delivery emails</h2><div class="suggestion-dates"></div><div class="suggestion-results"></div>';
+  }
+  const dates = panel.querySelector('.suggestion-dates');
+  let body, dateControl = '';
+  if (authUser?.role !== 'manager') {
+    body = '<p>Sign in as Shop owner to check Lehmanns delivery emails automatically.</p>';
+  } else if (deliverySuggestionError) {
+    body = '<p role="status">' + esc(deliverySuggestionError) + '</p>';
+  } else if (!deliverySuggestions) {
+    body = '<p role="status">Checking Lehmanns delivery emails…</p>';
+  } else {
+    const days = deliverySuggestions.days || [];
+    const report = days.find(day => day.date === selectedDeliveryDay) || days[0] || deliverySuggestions;
+    if (selectedDeliveryDay && report.date !== selectedDeliveryDay) selectedDeliveryDay = '';
+    if (days.length > 1) {
+      dateControl = '<label>Email date <select aria-label="Delivery email date">' +
+        days.map(day => '<option value="' + esc(day.date) + '">' + esc(day.date) + '</option>').join('') +
+        '</select></label>';
+    } else if (report.date) {
+      dateControl = '<p>Email date: ' + esc(report.date) + '</p>';
+    }
+    const exact = report.items.filter(item => item.confidence === 'exact');
+    const possible = report.items.filter(item => item.confidence === 'possible');
+    body = '<p>' + esc(report.mailCount) + ' delivery emails · ' + esc(report.lineCount) +
+      ' item lines · ' + esc(report.unitCount) + ' units · Checked ' + esc(timestamp(deliverySuggestions.checkedAt)) + '</p>';
+    if (deliverySuggestions.truncated) body += '<p>Only part of the mailbox search could be checked.</p>';
+    if (report.unreadableCount) body += '<p>Emails with missing or unreadable item details: ' + esc(report.unreadableCount) + '.</p>';
+    body += suggestionsTable(exact, 'Orders to check before marking “Here in the shop”') +
+      suggestionsTable(possible, 'Possible matches · check the title and edition');
+    if (!exact.length && !possible.length) body += '<p>No customer orders matched the delivery emails checked.</p>';
+    if (report.unmatchedCount) body += '<p>Delivery lines without a matching customer order: ' + esc(report.unmatchedCount) + '.</p>';
+  }
+  if (dates.innerHTML !== dateControl && (!dateControl || !dates.contains(document.activeElement))) dates.innerHTML = dateControl;
+  const select = dates.querySelector('select');
+  if (select && dateControl) {
+    select.value = selectedDeliveryDay || deliverySuggestions.days[0].date;
+    select.onchange = () => {
+      selectedDeliveryDay = select.value;
+      paintDeliverySuggestions();
+    };
+  }
+  panel.querySelector('.suggestion-results').innerHTML = body;
+}
+
+async function checkDeliverySuggestions() {
+  paintDeliverySuggestions();
+  if (!hostedStorage || view !== 'deliveries' || authUser?.role !== 'manager' ||
+      document.hidden || deliverySuggestionRequest || Date.now() < nextDeliverySuggestionCheck) return;
+  deliverySuggestionRequest = api('/api/delivery-suggestions');
+  try {
+    const report = await deliverySuggestionRequest;
+    if (!Array.isArray(report.items)) throw Error('Unexpected delivery email response.');
+    deliverySuggestions = report;
+    deliverySuggestionError = '';
+    nextDeliverySuggestionCheck = Date.now() + 60000;
+  } catch (error) {
+    deliverySuggestions = null;
+    deliverySuggestionError = 'Delivery email check unavailable. ' + error.message;
+    nextDeliverySuggestionCheck = Date.now() + 30000;
+  } finally {
+    deliverySuggestionRequest = null;
+    paintDeliverySuggestions();
+  }
+}
 function renderTasks(){const rows=orders.filter(o=>active(o)&&alertFor(o));$('#content').innerHTML=`<section class="card task-list"><div class="card-heading"><h3>Follow-ups assigned to your team</h3><span class="badge orange">${rows.length} open</span></div>${rows.map(o=>`<div class="follow-item"><span class="follow-icon ${alertFor(o).level}">!</span><div><strong>${esc(alertFor(o).task)} · ${esc(o.reference)}</strong><small>${esc(o.customer)} · ${esc(o.book)}<br>Assigned to ${esc(o.owner)} · ${esc(alertFor(o).text)}</small></div><button data-open="${o.id}">Open order →</button></div>`).join('')||'<div class="empty">No outstanding follow-ups.</div>'}<p class="hint">Orders needing supplier follow-up appear here with their responsible employee.</p></section>`;bindOpen();}
 function renderReports(){const month=new Date().toISOString().slice(0,7);const completed=orders.filter(o=>o.receivedAt&&o.receivedAt.startsWith(month));const avg=rows=>rows.length?(rows.reduce((sum,o)=>sum+(new Date(o.receivedAt)-new Date(o.createdAt))/86400000,0)/rows.length).toFixed(1)+' days':'—';const old=orders.filter(o=>active(o)&&days(o.createdAt)>7);$('#content').innerHTML=`<div class="bottom-grid"><div class="card"><div class="eyebrow">REQUEST → FIRST ARRIVAL · THIS MONTH</div><h1>${avg(completed)}</h1><p>Across ${completed.length} orders with an arrival recorded this month. Partial arrivals count as first arrival.</p></div><div class="card"><div class="eyebrow">OUTSTANDING MORE THAN A WEEK</div><h1>${old.length}</h1><p>Customer and stock requests still open after 7 calendar days.</p></div></div><section class="panel report-table"><table><thead><tr><th>Supplier</th><th>Arrived this month</th><th>Average request → arrival</th><th>Open orders</th></tr></thead><tbody>${supplierNames().map(s=>`<tr><td>${s}</td><td>${completed.filter(o=>o.supplier===s).length}</td><td>${avg(completed.filter(o=>o.supplier===s))}</td><td>${orders.filter(o=>active(o)&&o.supplier===s).length}</td></tr>`).join('')}</tbody></table></section><section class="panel report-table"><div class="card-heading card"><h3>Open more than a week</h3></div>${table(old)}</section>`;bindTable(old);}
 function areaFor(v){return ['staff','chat','accounts'].includes(v)?'team':v==='deliveries'?'deliveries':'orders';}
@@ -120,7 +211,8 @@ async function showGmailMessage(m){if(hostedStorage&&m.preview){try{m=await api(
 
 let invoices=[],invoiceFilter='all',invoiceSearch='',invoiceWorker='Shop team';
 async function refreshInvoices(){if(hostedStorage&&hostedInvoicesRevision===sharedRevision)return;invoices=await api('/api/invoices');if(hostedStorage)hostedInvoicesRevision=sharedRevision;}
-async function renderInvoiceDesk(){try{await refreshInvoices();if(view!=='deliveries')return;const rows=invoices.filter(o=>(invoiceFilter==='all'||invoiceFilter==='open'&&o.status!=='checked'||invoiceFilter==='issues'&&o.status==='checked'&&(DeliveryModel.totals(o).missing||DeliveryModel.totals(o).damaged))&&`${o.number} ${o.supplier}`.toLowerCase().includes(invoiceSearch.toLowerCase()));$('#content').innerHTML=`<div class="notice"><span>▣</span><span><strong>Invoice check-in · supplier records only.</strong> Check the complete invoice, including shop stock. Good items from a finished check update linked customer orders. Supplier drafts contain no customer details.</span></div><section class="panel"><div class="tabs">${[['all','All invoices'],['open','Waiting / in progress'],['issues','Checked with issues']].map(([id,label])=>`<button data-invoice-filter="${id}" class="${invoiceFilter===id?'active':''}">${label}</button>`).join('')}</div><div class="toolbar"><label class="search"><span>⌕</span><input id="invoice-search" aria-label="Find invoice" placeholder="Find invoice number or supplier…" value="${esc(invoiceSearch)}"></label><span class="hint compact-hint">${authIsDemo?'Sample invoices are ready to try. ':''}Invoice-email import is not connected.</span></div><div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Supplier</th><th>Expected</th><th>Invoiced</th><th>Progress</th><th>Result</th><th></th></tr></thead><tbody>${rows.map(o=>{const t=DeliveryModel.totals(o);return `<tr><td><button class="order-link" data-invoice="${o.id}"><strong>${esc(o.number)}</strong><span class="subtext">${o.lines.length} invoice lines</span></button></td><td>${esc(o.supplier)}</td><td>${date(o.expectedDate)}</td><td>${t.invoiced} units</td><td>${o.lines.length-t.unchecked} / ${o.lines.length} lines checked</td><td><span class="badge ${o.status==='checked'?(t.missing||t.damaged?'orange':'green'):o.status==='checking'?'blue':''}">${o.status==='checked'?(t.missing||t.damaged?'Checked · discrepancies':'Checked · complete'):o.status==='checking'?'Unpacking':'Awaiting delivery'}</span></td><td><button class="secondary" data-invoice-labels="${o.id}">Customer labels</button> <button class="secondary" data-invoice="${o.id}">${o.status==='checked'?'Review check-in':'Open invoice →'}</button></td></tr>`;}).join('')||'<tr><td colspan="7" class="empty">No invoices match. Use New invoice to enter one.</td></tr>'}</tbody></table></div></section><p class="hint">Finish the delivery check once. Linked customer orders update automatically; then notify customers from their orders.</p>`;
+async function renderInvoiceDesk(){try{await refreshInvoices();if(view!=='deliveries')return;const rows=invoices.filter(o=>(invoiceFilter==='all'||invoiceFilter==='open'&&o.status!=='checked'||invoiceFilter==='issues'&&o.status==='checked'&&(DeliveryModel.totals(o).missing||DeliveryModel.totals(o).damaged))&&`${o.number} ${o.supplier}`.toLowerCase().includes(invoiceSearch.toLowerCase()));$('#content').innerHTML=`${hostedStorage?'<section id="delivery-suggestions" class="panel"></section>':''}<div class="notice"><span>▣</span><span><strong>Invoice check-in · supplier records only.</strong> Check the complete invoice, including shop stock. Good items from a finished check update linked customer orders. Supplier drafts contain no customer details.</span></div><section class="panel"><div class="tabs">${[['all','All invoices'],['open','Waiting / in progress'],['issues','Checked with issues']].map(([id,label])=>`<button data-invoice-filter="${id}" class="${invoiceFilter===id?'active':''}">${label}</button>`).join('')}</div><div class="toolbar"><label class="search"><span>⌕</span><input id="invoice-search" aria-label="Find invoice" placeholder="Find invoice number or supplier…" value="${esc(invoiceSearch)}"></label>${authIsDemo?'<span class="hint compact-hint">Sample invoices are ready to try.</span>':''}</div><div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Supplier</th><th>Expected</th><th>Invoiced</th><th>Progress</th><th>Result</th><th></th></tr></thead><tbody>${rows.map(o=>{const t=DeliveryModel.totals(o);return `<tr><td><button class="order-link" data-invoice="${o.id}"><strong>${esc(o.number)}</strong><span class="subtext">${o.lines.length} invoice lines</span></button></td><td>${esc(o.supplier)}</td><td>${date(o.expectedDate)}</td><td>${t.invoiced} units</td><td>${o.lines.length-t.unchecked} / ${o.lines.length} lines checked</td><td><span class="badge ${o.status==='checked'?(t.missing||t.damaged?'orange':'green'):o.status==='checking'?'blue':''}">${o.status==='checked'?(t.missing||t.damaged?'Checked · discrepancies':'Checked · complete'):o.status==='checking'?'Unpacking':'Awaiting delivery'}</span></td><td><button class="secondary" data-invoice-labels="${o.id}">Customer labels</button> <button class="secondary" data-invoice="${o.id}">${o.status==='checked'?'Review check-in':'Open invoice →'}</button></td></tr>`;}).join('')||'<tr><td colspan="7" class="empty">No invoices match. Use New invoice to enter one.</td></tr>'}</tbody></table></div></section><p class="hint">Finish the delivery check once. Linked customer orders update automatically; then notify customers from their orders.</p>`;
+if (hostedStorage) void checkDeliverySuggestions();
 document.querySelectorAll('[data-invoice-labels]').forEach(b=>b.onclick=()=>openInvoiceLabels(b.dataset.invoiceLabels));document.querySelectorAll('[data-invoice]').forEach(b=>b.onclick=()=>openInvoice(b.dataset.invoice));document.querySelectorAll('[data-invoice-filter]').forEach(b=>b.onclick=()=>{invoiceFilter=b.dataset.invoiceFilter;renderInvoiceDesk();});$('#invoice-search').oninput=e=>{invoiceSearch=e.target.value;const cursor=e.target.selectionStart;renderInvoiceDesk().then(()=>{if($('#invoice-search')){$('#invoice-search').focus();$('#invoice-search').setSelectionRange(cursor,cursor);}});};}catch(e){toast(e.message);}}
 function showInvoiceDialog(html){$('#invoice-content').innerHTML=html;if(!$('#invoice-dialog').open)$('#invoice-dialog').showModal();bindClose();}
 function invoiceHeader(title,subtitle='SUPPLIER DELIVERY CHECK-IN'){return `<div class="modal-heading"><div><div class="eyebrow">${esc(subtitle)}</div><h2>${esc(title)}</h2></div><button class="close" data-close="invoice-dialog" aria-label="Close">×</button></div>`;}
