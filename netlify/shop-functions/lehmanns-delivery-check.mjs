@@ -1,9 +1,31 @@
 import {configStatus, createHostedGmailService, gmailEncryptionKey, HostedGmailStore} from '../../hosted/gmail.mjs';
 import {SupabaseStore} from '../../hosted/store.mjs';
-import {scanDeliveries} from '../../hosted/delivery-suggestions.mjs';
-import {readDeliveryScan, saveDeliveryScan} from '../../hosted/delivery-scan-cache.mjs';
+import {deliverySnapshotFromEvents} from '../../hosted/delivery-suggestions.mjs';
+import {saveDeliveryScan} from '../../hosted/delivery-scan-cache.mjs';
+import {scanLehmannsStatusEvents} from '../../hosted/lehmanns-order-events.mjs';
+import {reconcileLehmanns} from '../../hosted/lehmanns-reconcile.mjs';
 
 export const config = {schedule: '*/15 * * * *'};
+const checkpointId = 'lehmanns-status-scan-v1';
+
+export async function updateFromLehmannsMail(store, gmail) {
+  const previous = await store.get('meta', checkpointId);
+  const scan = await scanLehmannsStatusEvents(gmail, previous?.scan);
+  let changedOrders = 0;
+  // An unseen email may refer to a second purchase of the same title. Only a
+  // complete scan can establish that a supplier order matches unambiguously.
+  if (!scan.truncated) {
+    const result = await reconcileLehmanns(store, scan.events);
+    changedOrders = new Set(result.applied.map(item => item.reference)).size;
+    await saveDeliveryScan(store, deliverySnapshotFromEvents(scan));
+  }
+  await store.transaction(['meta'], tx => {
+    const current = tx.get('meta', checkpointId);
+    if ((current?.version || 0) !== (previous?.version || 0)) return;
+    tx.put('meta', checkpointId, {id:checkpointId, version:(current?.version || 0) + 1, scan});
+  }, {meta:[checkpointId]});
+  return {events:scan.events.length, pending:scan.truncated, changedOrders};
+}
 
 // Netlify schedules this only on the published site. Keep development and preview
 // invocations away from the production mailbox and database.
@@ -22,10 +44,8 @@ export default async function check() {
     const gmailStore = new HostedGmailStore(store, gmailEncryptionKey(env));
     if (!await gmailStore.has(mailbox)) return new Response(null, {status:204});
     const gmail = createHostedGmailService({env, mailboxes:[mailbox], store:gmailStore, fetcher});
-    const previous = await readDeliveryScan(store, Infinity);
-    const scan = await scanDeliveries(gmail, previous);
-    await saveDeliveryScan(store, scan);
-    console.info('Lehmanns delivery check complete', {deliveries:scan.deliveries.length, truncated:scan.truncated});
+    const counts = await updateFromLehmannsMail(store, gmail);
+    console.info('Lehmanns order status check', counts);
     return new Response(null, {status:204});
   } catch {
     console.error('Lehmanns delivery check could not finish.');

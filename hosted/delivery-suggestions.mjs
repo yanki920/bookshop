@@ -6,6 +6,7 @@ const normalize = value => String(value ?? '').normalize('NFKC').toLowerCase()
   .replace(/[\u0591-\u05bd\u05bf-\u05c2\u05c4\u05c5\u05c7\u200b-\u200f\u202a-\u202e\u2060-\u206f]/gu, '')
   .replace(/["'‘’“”׳״]/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const open = new Set(['new','ordered','dispatched','partial']);
+export {normalize as normalizeLehmannsTitle};
 const shopDay = new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Brussels',year:'numeric',month:'2-digit',day:'2-digit'});
 
 function looksSimilar(a,b) {
@@ -36,6 +37,17 @@ export function compareDeliveries(scan, orders) {
       day.lineCount++;
       day.unitCount += line.quantity;
       const title = normalize(line.title);
+      const credited = orders.find(o=>{
+        const receipt=o.lehmanns;
+        return receipt?.stage==='delivered' && receipt.reference===shipment.reference &&
+          receipt.title===title && receipt.quantity===line.quantity && (receipt.messageId===shipment.messageId ||
+          (!!receipt.tracking && receipt.tracking===shipment.tracking));
+      });
+      if (credited) {
+        day.items.push({reference:credited.reference,title:credited.book,deliveredTitle:line.title,supplierOrder:shipment.reference,
+          quantity:line.quantity,orderedQuantity:credited.quantity,status:credited.status,confidence:'applied',reason:''});
+        continue;
+      }
       const available = books.filter(({order}) => !(Date.parse(order.createdAt) > shipment.receivedAt || Date.parse(order.orderedAt) > shipment.receivedAt));
       const exact = available.filter(book => book.title === title);
       const candidates = (exact.length ? exact : available.filter(book => looksSimilar(title,book.title)))
@@ -68,6 +80,24 @@ export function compareDeliveries(scan, orders) {
     items,days,unmatchedCount:total('unmatchedCount'),unreadableCount:total('unreadableCount'),truncated:scan.truncated};
 }
 
+function addDelivery(shipments,parsed) {
+  const key = parsed.reference + ':' + (parsed.tracking || parsed.messageId);
+  const previous = shipments.get(key);
+  if (!previous) shipments.set(key,parsed);
+  else if (previous.complete !== parsed.complete || JSON.stringify(previous.lines) !== JSON.stringify(parsed.lines))
+    shipments.set(key,{...previous,complete:false,lines:[]});
+}
+
+export function deliverySnapshotFromEvents(scan) {
+  const shipments=new Map();
+  for (const event of scan.events) {
+    if (event.stage!=='delivered') continue;
+    const {reference,tracking,lines,complete,messageId,receivedAt}=event;
+    addDelivery(shipments,{reference,tracking,lines,complete,messageId,receivedAt});
+  }
+  return {checkedAt:scan.checkedAt,truncated:scan.truncated,deliveries:[...shipments.values()]};
+}
+
 export async function scanDeliveries(gmail, previousScan=null) {
   const seenIds = new Set(), shipments = new Map();
   const previousById = new Map((previousScan?.deliveries||[]).filter(d=>d.complete&&d.messageId).map(d=>[d.messageId,d]));
@@ -84,13 +114,9 @@ export async function scanDeliveries(gmail, previousScan=null) {
     deliveries.forEach((parsed,i)=>{
       seenIds.add(ids[i]);
       if (!parsed) return;
-      const key = parsed.reference + ':' + (parsed.tracking || parsed.messageId);
-      const previous = shipments.get(key);
       // Distinct LB orders can share one tracking number. Duplicate notices for
       // the same order and shipment describe its contents a second time.
-      if (!previous) shipments.set(key,parsed);
-      else if (previous.complete !== parsed.complete || JSON.stringify(previous.lines) !== JSON.stringify(parsed.lines))
-        shipments.set(key,{...previous,complete:false,lines:[]});
+      addDelivery(shipments,parsed);
     });
     pageToken=page.nextPageToken;
     if (!ids.length && pageToken) break;
