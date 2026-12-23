@@ -59,3 +59,51 @@ test('groups by Brussels arrival date while checking duplicate matches across da
   assert.deepEqual(report.days.map(d=>d.items[0].confidence),['possible','possible']);
   assert.equal(report.unitCount,6);
 });
+
+test('keeps unmatched lines and closed or later orders visible without crediting another receipt',()=>{
+  const lines=[
+    {title:'Already stocked',quantity:8},
+    {title:'דגל מחנה אפרים עם פניני דגל מחנה אפרים פאר מקדושים',quantity:1},
+    {title:'Kleinman Ed Midrash Rabbah Shemos Vol 1 Parshiyos Shemos',quantity:1},
+    {title:'Permission to Receive',quantity:1},
+    {title:'היו דברים מעולם עה״ת בראשית',quantity:6},
+    {title:'Completely unrelated title',quantity:4},
+  ];
+  const delivery={reference:'LB20',messageId:'m20',complete:true,receivedAt:date,lines};
+  const base={kind:'Customer',supplier:'Lehmanns',status:'new',quantity:1};
+  const orders=[
+    {...base,reference:'TF-A',book:'Already stocked',status:'collected',quantity:6,createdAt:'2026-12-23'},
+    {...base,reference:'TF-B',book:'דגל פאר'},
+    {...base,reference:'TF-C',book:'Kleinman Ed Midrash Rabbah: Shemos 2 vol'},
+    {...base,reference:'TF-D',book:'Permission to Recieve'},
+    {...base,reference:'TF-E',book:'היו דברים מעולם בראשית',quantity:4,createdAt:'2026-12-23'},
+    {...base,reference:'TF-X',book:'Completely unrelated title',supplier:'Other'},
+  ];
+  const before=structuredClone(orders);
+  const day=compareDeliveries({deliveries:[delivery]},orders).days[0];
+  assert.deepEqual(day.items.map(i=>[i.reference,i.confidence]),[['TF-B','possible'],['TF-C','possible'],['TF-D','possible']]);
+  assert.match(day.items[1].reason,/volume of the set/);
+  assert.equal(day.unmatched.length,3);
+  const [closed,late,none]=day.unmatched;
+  assert.equal(closed.candidates[0].reference,'TF-A');
+  assert.equal(closed.candidates[0].status,'collected');
+  assert.match(closed.candidates[0].reason,/quantities differ.*Receipt is already recorded.*link.*unconfirmed/);
+  assert.equal(late.candidates[0].reference,'TF-E');
+  assert.match(late.candidates[0].reason,/quantities differ.*entered after/);
+  assert.deepEqual([none.supplierOrder,none.title,none.quantity,none.candidates],['LB20','Completely unrelated title',4,[]]);
+  assert.match(none.reason,/No matching title/);
+  assert.deepEqual(orders,before);
+});
+
+test('shows both original supplier lines of a recorded set only for its own delivery',()=>{
+  const lines=[{title:'Shemos Vol 1',quantity:1},{title:'Shemos Vol 2',quantity:1}];
+  const shipment={reference:'LB20',messageId:'parcel20',tracking:'TRACK20',complete:true,receivedAt:date,lines};
+  const order={kind:'Customer',book:'Shemos 2 vol',supplier:'Lehmanns',quantity:1,status:'received',reference:'TF-1',
+    lehmanns:{stage:'delivered',reference:'LB20',messageId:'parcel20',tracking:'TRACK20',
+      lines:lines.map(line=>({title:line.title.toLowerCase(),quantity:1}))}};
+  const other={...shipment,reference:'LB21',messageId:'parcel21'};
+  const {days:[day]}=compareDeliveries({deliveries:[shipment,other]},[order]);
+  assert.deepEqual(day.items.map(i=>[i.reference,i.deliveredTitle,i.confidence]),
+    [['TF-1','Shemos Vol 1','applied'],['TF-1','Shemos Vol 2','applied']]);
+  assert.deepEqual(day.unmatched.map(i=>i.supplierOrder),['LB21','LB21']);
+});

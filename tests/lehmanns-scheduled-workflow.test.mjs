@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {MemoryStore} from './helpers/hosted-store.mjs';
 import {createHostedGmailService, HostedGmailStore, gmailEncryptionKey} from '../hosted/gmail.mjs';
+import {updateOrder} from '../hosted/orders.mjs';
 import {updateFromLehmannsMail} from '../netlify/shop-functions/lehmanns-delivery-check.mjs';
 
 const mailbox = 'tiferesjudaica@gmail.com';
@@ -26,7 +27,7 @@ test('scheduled scans advance verified Lehmanns lines in order and replay withou
   const first = Date.now() - 60000;
   const order = {
     id:'target', reference:'TF-42', kind:'Customer', book:'Fixture Book', quantity:2,
-    supplier:'Lehmanns', status:'new', received:0, damaged:0, version:1, history:[],
+    supplier:'Lehmanns', status:'new', received:0, damaged:0, version:1, history:[], payment:'Paid', owner:'Shop owner',
     createdAt:new Date(first - 60000).toISOString(),
   };
   const otherVendor = {...order, id:'other', reference:'TF-43', supplier:'Other supplier'};
@@ -86,6 +87,20 @@ test('scheduled scans advance verified Lehmanns lines in order and replay withou
   assert.equal(beforeReplay.quantity, 2);
   assert.equal((await updateFromLehmannsMail(store, gmail)).changedOrders, 0);
   assert.deepEqual(await store.get('orders', order.id), beforeReplay);
+
+  // A second delivery notice may arrive after the shop staff records pickup.
+  const collectedAt = new Date(first + 3000).toISOString();
+  const collected = updateOrder(beforeReplay, {action:'collect', version:beforeReplay.version}, collectedAt);
+  assert.equal(collected.status, 'collected');
+  assert.equal(collected.history.at(-1).by, order.owner);
+  await store.transaction([], tx => tx.put('orders', order.id, collected));
+  const repeat = notice('repeat', first + 4000, 'A shipment from order #LB9001 has been delivered',
+    reference + '\nYour order has been delivered\n' + shipment);
+  messages.set(repeat.id, repeat);
+  const afterCollection = await updateFromLehmannsMail(store, gmail);
+  assert.equal(afterCollection.pending, false);
+  assert.equal(afterCollection.changedOrders, 0);
+  assert.deepEqual(await store.get('orders', order.id), collected);
   assert.deepEqual(await store.get('orders', otherVendor.id), otherVendor);
   assert.deepEqual(await store.get('orders', unverifiedBook.id), unverifiedBook);
   assert.deepEqual(await store.list('invoices'), []);

@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {normalizeLehmannsTitle as normalized} from './delivery-suggestions.mjs';
+import {transposedTitle,setSpecification,sameSeriesBook,setGroup} from './lehmanns-title-matches.mjs';
 
 const statuses = {ordered:'ordered',dispatched:'dispatched',delivered:'received'};
 const rank = {new:0,ordered:1,dispatched:2,received:3};
@@ -41,12 +42,48 @@ function groupLines(events) {
   return [...groups.values()];
 }
 
-function matches(order,g,claim) {
+function sameOrder(order,g) {
   return order.kind==='Customer' && (order.productType||'book')==='book' &&
-    ['lehmans','lehmanns'].includes(normalized(order.supplier)) && normalized(order.book)===g.title &&
+    ['lehmans','lehmanns'].includes(normalized(order.supplier)) &&
     (!g.shopReference || order.reference===g.shopReference) &&
-    (!claim || order.id===claim.orderId) && (!order.lehmanns || order.lehmanns.reference===g.reference) &&
+    (!order.lehmanns || order.lehmanns.reference===g.reference) &&
     g.events.some(e=>Date.parse(order.createdAt)<=e.receivedAt);
+}
+
+function matchingPlans(groups,orders,tx) {
+  const plans=[];
+  const titles=new Map(orders.map(o=>[o.id,normalized(o.book)]));
+  const sets=new Map();
+  for (const title of titles.values()) {
+    const spec=setSpecification(title);
+    if (spec) sets.set(title,spec);
+  }
+  function plan(group,parts,candidates) {
+    const claims=parts.map(p=>tx.get('meta',p.key)).filter(Boolean);
+    plans.push({group,parts,claims,candidates:candidates.filter(o=>claims.every(c=>c.orderId===o.id))});
+  }
+  for (const group of groups) {
+    plan(group,[group],orders.filter(o=>sameOrder(o,group) &&
+      (titles.get(o.id)===group.title || transposedTitle(titles.get(o.id),group.title))));
+  }
+  for (const [title,spec] of sets) {
+    const byReference=new Map();
+    for (const g of groups.filter(g=>sameSeriesBook(g.title,spec.book))) {
+      if (!byReference.has(g.reference)) byReference.set(g.reference,[]);
+      byReference.get(g.reference).push(g);
+    }
+    for (const parts of byReference.values()) {
+      if (!parts.some(p=>/\b(?:vol|volume) [1-9]\b/.test(p.title))) continue;
+      const group=setGroup(parts,spec,title);
+      const candidates=orders.filter(o=>titles.get(o.id)===title && parts.some(p=>sameOrder(o,p)));
+      // An abbreviated individual-volume or competing edition order is also
+      // evidence of ambiguity even when it is not an exact supplier title.
+      if (orders.some(o=>titles.get(o.id)!==title && sameSeriesBook(titles.get(o.id),spec.book) &&
+          parts.some(p=>sameOrder(o,p)))) group.reason='Another shop order requests this series and book.';
+      plan(group,parts,candidates);
+    }
+  }
+  return plans;
 }
 
 function isProtected(order,event) {
@@ -64,18 +101,21 @@ export async function reconcileLehmanns(store,events) {
   if (!groups.length) return {applied:[],review:[]};
   return store.transaction(['orders','allocations','meta'],tx=>{
     const orders=tx.list('orders'), allocations=tx.list('allocations');
-    const applied=[],review=[],competing=new Map(),plans=[];
-    for (const group of groups) {
-      const claim=tx.get('meta',group.key);
-      const candidates=orders.filter(o=>matches(o,group,claim));
+    const applied=[],review=[],competing=new Map(),lineOrders=new Map();
+    const plans=matchingPlans(groups,orders,tx);
+    for (const {parts,candidates} of plans) {
       for (const order of candidates) competing.set(order.id,(competing.get(order.id)||0)+1);
-      plans.push({group,candidates,claim});
+      for (const part of parts) {
+        if (!lineOrders.has(part.key)) lineOrders.set(part.key,new Set());
+        for (const order of candidates) lineOrders.get(part.key).add(order.id);
+      }
     }
-    for (const {group,candidates,claim} of plans) {
+    for (const {group,parts,candidates,claims} of plans) {
       if (!candidates.length) continue;
       const [order]=candidates;
       let reason=group.reason;
-      if (candidates.length!==1 || competing.get(order.id)!==1) reason='Several shop orders or supplier orders match.';
+      if (candidates.length!==1 || competing.get(order.id)!==1 || parts.some(p=>lineOrders.get(p.key).size!==1))
+        reason='Several shop orders or supplier orders match.';
       else if (order.quantity!==group.quantity) reason='Quantity differs from the shop order.';
       if (reason) {
         review.push({supplierOrder:group.reference,references:candidates.map(o=>o.reference),reason});
@@ -86,10 +126,11 @@ export async function reconcileLehmanns(store,events) {
       for (const event of group.events) {
         const status=statuses[event.stage];
         if (isProtected(order,event) || rank[order.status]>=rank[status] ||
-            (claim && rank[claim.status]>=rank[status])) continue;
+            claims.some(claim=>rank[claim.status]>=rank[status])) continue;
         const at=new Date(event.receivedAt).toISOString();
         const evidence={reference:group.reference,stage:event.stage,at,messageId:event.messageId,
           tracking:event.tracking||'',title:group.title,quantity:group.quantity};
+        if (parts.length>1) evidence.lines=parts.map(p=>({title:p.title,quantity:p.quantity}));
         order.status=status;
         if (status==='ordered') order.orderedAt??=at;
         if (status==='dispatched') order.dispatchedAt??=at;
@@ -103,7 +144,7 @@ export async function reconcileLehmanns(store,events) {
         order.history.push({at,by:'Lehmanns',text:'Supplier email · '+group.reference+' · '+status,
           source:{supplier:'Lehmanns',reference:group.reference,messageId:event.messageId,stage:event.stage}});
         tx.put('orders',order.id,order);
-        tx.put('meta',group.key,{id:group.key,orderId:order.id,status});
+        for (const part of parts) tx.put('meta',part.key,{id:part.key,orderId:order.id,status});
         applied.push({reference:order.reference,title:order.book,status,supplierOrder:group.reference,at});
       }
     }

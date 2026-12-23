@@ -19,7 +19,47 @@ function looksSimilar(a,b) {
   const left = new Set(a.split(' ').filter(w => w.length >= 3));
   const right = new Set(b.split(' ').filter(w => w.length >= 3));
   const common = [...left].filter(w => right.has(w)).length;
-  return common >= 3 && common >= Math.min(left.size,right.size) * 0.8;
+  if (common >= 3 && common >= Math.min(left.size,right.size) * 0.8) return true;
+  // Short Hebrew shop titles sometimes contain just the work and the edition.
+  // Both full words must appear in the supplier title, in the same order.
+  const words = b.split(' ');
+  if (words.length === 2 && words.every(w => /^\p{Script=Hebrew}{3,}$/u.test(w))) {
+    const supplied = a.split(' '), first = supplied.indexOf(words[0]);
+    return first >= 0 && supplied.indexOf(words[1],first+1) > first;
+  }
+  return false;
+}
+
+const arrived = new Set(['received','notified','collected']);
+function reviewReason(supplied, shop, quantity) {
+  const parts = [];
+  if (supplied !== shop.title) {
+    const byVolume = /\bvol(?:ume)?\s+\d+\b/.test(supplied) && /\b\d+\s+vol(?:ume)?s?\b/.test(shop.title);
+    parts.push(byVolume ? 'The email lists one volume of the set on the shop order.' : 'Check the spelling, edition or set.');
+  }
+  if (quantity !== Number(shop.order.quantity)) parts.push('The delivered and ordered quantities differ.');
+  return parts.join(' ');
+}
+
+function unmatchedLine(books, shipment, line, title) {
+  const exact = books.filter(book => book.title === title);
+  const relevant = exact.length ? exact : books.filter(book => looksSimilar(title,book.title));
+  const candidates = relevant.map(book => {
+    const {order} = book;
+    const reasons = [reviewReason(title,book,line.quantity)];
+    if (arrived.has(order.status) || Number(order.received) >= Number(order.quantity)) {
+      reasons.push('Receipt is already recorded. Its link to this shipment is unconfirmed.');
+    } else if (Date.parse(order.createdAt) > shipment.receivedAt) {
+      reasons.push('The shop order was entered after the delivery email.');
+    } else if (Date.parse(order.orderedAt) > shipment.receivedAt) {
+      reasons.push('The recorded order date is later than the delivery email.');
+    } else {
+      reasons.push('The order has no open copies eligible for this delivery.');
+    }
+    return {reference:order.reference,title:order.book,orderedQuantity:order.quantity,status:order.status,reason:reasons.filter(Boolean).join(' ')};
+  });
+  return {supplierOrder:shipment.reference,title:line.title,quantity:line.quantity,candidates,
+    reason:candidates.length ? '' : 'No matching title found among Lehmanns customer orders.'};
 }
 
 export function compareDeliveries(scan, orders) {
@@ -29,7 +69,7 @@ export function compareDeliveries(scan, orders) {
   const byDay = new Map();
   for (const shipment of scan.deliveries) {
     const date = Number.isFinite(shipment.receivedAt) ? shopDay.format(shipment.receivedAt) : '';
-    if (!byDay.has(date)) byDay.set(date,{date,mailCount:0,lineCount:0,unitCount:0,items:[],unmatchedCount:0,unreadableCount:0});
+    if (!byDay.has(date)) byDay.set(date,{date,mailCount:0,lineCount:0,unitCount:0,items:[],unmatched:[],unmatchedCount:0,unreadableCount:0});
     const day = byDay.get(date);
     day.mailCount++;
     if (!shipment.complete) day.unreadableCount++;
@@ -40,7 +80,8 @@ export function compareDeliveries(scan, orders) {
       const credited = orders.find(o=>{
         const receipt=o.lehmanns;
         return receipt?.stage==='delivered' && receipt.reference===shipment.reference &&
-          receipt.title===title && receipt.quantity===line.quantity && (receipt.messageId===shipment.messageId ||
+          ((receipt.title===title && receipt.quantity===line.quantity) ||
+          receipt.lines?.some(part=>part.title===title && part.quantity===line.quantity)) && (receipt.messageId===shipment.messageId ||
           (!!receipt.tracking && receipt.tracking===shipment.tracking));
       });
       if (credited) {
@@ -52,11 +93,15 @@ export function compareDeliveries(scan, orders) {
       const exact = available.filter(book => book.title === title);
       const candidates = (exact.length ? exact : available.filter(book => looksSimilar(title,book.title)))
         .filter(({order}) => open.has(order.status) && Number(order.quantity) > Number(order.received ?? 0));
-      if (!candidates.length) day.unmatchedCount++;
-      for (const {order} of candidates) {
+      if (!candidates.length) {
+        day.unmatched.push(unmatchedLine(books,shipment,line,title));
+        day.unmatchedCount++;
+      }
+      for (const candidate of candidates) {
+        const {order} = candidate;
         let reason = '';
         if (!shipment.complete) reason = 'Check the incomplete delivery notice.';
-        else if (!exact.length) reason = 'Check the spelling, edition or set.';
+        else if (!exact.length) reason = reviewReason(title,candidate,line.quantity);
         else if (exact.length > 1) reason = 'The title appears on several shop orders.';
         else if (Number(order.received) > 0 || Number(order.damaged) > 0) reason = 'This order already has received or damaged copies.';
         else if (line.quantity !== Number(order.quantity)) reason = 'The delivered and ordered quantities differ.';

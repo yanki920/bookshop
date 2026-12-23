@@ -24,7 +24,9 @@ if(o.status==='partial')return {level:'orange',text:o.damaged?'Damage / shortage
 return null;
 }
 function badge(o){const a=alertFor(o);return `<span class="badge ${a?.level||(['received','notified'].includes(o.status)?'green':o.status==='partial'?'orange':'blue')}">${esc(o.manualStatus?.status===o.status?DeliveryChain.stage(o).text:a?.text||DeliveryChain.stage(o).text)}</span>`;}
-function orderChain(o){const current=DeliveryChain.stage(o);return `<section class="order-chain" aria-label="Order progress"><strong>${esc(current.text)}</strong><ol>${['Request taken','Ordered','On the way','Here in shop','Notification recorded','Collected'].map((text,i)=>`<li class="${i<current.index?'done':i===current.index?'current':''}" ${i===current.index?'aria-current="step"':''}>${esc(text)}</li>`).join('')}</ol>${o.status==='partial'?`<p>${o.received} good item(s) in shop. ${o.quantity-o.received} still outstanding.</p>`:''}</section>`;}
+function needsCollectionPayment(o) {
+  return o.kind==='Customer' && o.productType!=='plate' && o.payment!=='Paid';
+}
 async function openOrderDelivery(o){await refreshInvoices();const found=invoices.filter(i=>i.supplier.toLowerCase()===o.supplier.toLowerCase()&&i.lines.some(l=>DeliveryChain.matches(l,o)));$('#detail-dialog').close();await go('deliveries');if(found.length===1)openInvoice(found[0].id);else toast(found.length?'Choose the invoice that contains this order.':'Upload the supplier invoice, then check it here.');}
 
 async function api(url,body){const r=await fetch(url,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:undefined);const contentType=r.headers.get('content-type')||'';if(!contentType.includes('application/json')){await r.text();throw Error([502,504].includes(r.status)?'The website could not finish this request. Try searching one mailbox at a time.':'The website returned a web page instead of data (HTTP '+r.status+'). Check whether your internet filter blocked the request.');}let data;try{data=await r.json();}catch{throw Error('The website returned an incomplete response. Please try again.');}if(!r.ok)throw Error(data.error||'Request failed');if(body&&hostedStorage)hostedInvoicesRevision=null;return data;}
@@ -38,7 +40,7 @@ if(supplier&&o.supplier!==supplier||payment&&o.payment!==payment)return false;
 if(tab==='all')return true;if(tab==='attention')return needsOrderAction(o);if(tab==='ready')return ['received','notified'].includes(o.status);if(tab==='overweek')return active(o)&&days(o.createdAt)>7;return o.status===tab;
 });}
 function needsOrderAction(o){return o.status!=='collected'&&(!!alertFor(o)||o.status==='new'||o.status==='received'||o.status==='partial'||(o.productType==='bag'&&o.custom?.customerPrice==null));}
-function nextOrderAction(o){if(alertFor(o))return 'Follow up with supplier';if(o.status==='collected')return 'Finished';if(!o.manualStatus&&Object.keys(o.deliveryReceipts||{}).length&&o.received<o.quantity)return 'Chase remaining items';if(o.productType==='bag'&&o.custom?.customerPrice==null)return 'Set customer price';return ({new:'Send order to supplier',ordered:o.supplierReadyAt?'Arrange delivery':o.confirmedAt?'Wait for supplier readiness':'Wait for supplier confirmation',dispatched:'Await delivery',partial:'Check missing items',received:'Notify customer',notified:'Await collection'})[o.status]||'Open order';}
+function nextOrderAction(o){if(o.status==='collected')return 'Finished';if(['received','notified'].includes(o.status))return needsCollectionPayment(o)?'Record payment':o.kind==='Stock'?'Mark shelved':'Mark collected';if(alertFor(o))return 'Follow up with supplier';if(!o.manualStatus&&Object.keys(o.deliveryReceipts||{}).length&&o.received<o.quantity)return 'Chase remaining items';if(o.productType==='bag'&&o.custom?.customerPrice==null)return 'Set customer price';return ({new:'Send order to supplier',ordered:o.supplierReadyAt?'Arrange delivery':o.confirmedAt?'Wait for supplier readiness':'Wait for supplier confirmation',dispatched:'Await delivery',partial:'Check missing items'})[o.status]||'Open order';}
 function table(rows,delivery=false){return `<div class="table-wrap"><table class="order-list"><thead><tr><th><input type="checkbox" id="select-all" aria-label="Select visible orders" ${rows.length&&rows.every(o=>selected.has(o.id))?'checked':''}></th><th>Book / item</th><th>Customer / phone</th><th class="supplier-column">Supplier</th><th>Status</th><th>Next action</th><th>${view==='bags'?'Customer price / payment':'Payment'}</th><th></th></tr></thead><tbody>${rows.map(o=>`<tr><td><input type="checkbox" data-select="${o.id}" aria-label="Select ${esc(o.reference)}" ${selected.has(o.id)?'checked':''}></td><td><button class="order-link" data-open="${o.id}"><strong dir="auto">${esc(o.book)}</strong><span class="subtext">${esc(o.reference)}${o.neededBy?' · Needed '+esc(date(o.neededBy)):''}${o.neededByJewish?' · '+esc(o.neededByJewish):''}</span></button></td><td>${o.phone?`<strong class="customer-phone" dir="ltr">${esc(o.phone)}</strong>`:''}<span class="customer-name" dir="auto">${esc(o.customer)}</span></td><td class="supplier-column">${esc(o.supplier||'Not ordered')}</td><td>${badge(o)}${lehmannsEvent(o)}</td><td><button class="next-order-action" data-open="${o.id}">${esc(nextOrderAction(o))}</button><small class="subtext">${esc(o.owner)}</small></td><td>${o.productType==='bag'?`<strong class="bag-price">${esc(bagPriceText(o))}</strong>`:''}<span class="payment ${esc(o.payment)}">${esc(o.payment==='Deposit'&&!o.depositAmount?'Deposit paid':paymentText(o))}</span></td><td><button class="row-arrow" data-open="${o.id}" aria-label="Open ${esc(o.reference)}">›</button></td></tr>`).join('')||'<tr><td colspan="8" class="empty">No orders in this list.</td></tr>'}</tbody></table></div>`;}
 function followCard(){const list=listOrders().filter(o=>active(o)&&alertFor(o)).sort((a,b)=>days(b.orderedAt)-days(a.orderedAt));return `<div class="card"><div class="card-heading"><h3>Needs a little attention</h3><button data-go="tasks">All follow-ups ↗</button></div>${list.slice(0,3).map(o=>`<div class="follow-item"><span class="follow-icon ${alertFor(o).level}">!</span><div><strong>${esc(o.supplier)} · ${esc(alertFor(o).task)}</strong><small>${esc(o.reference)} · ${esc(o.customer)} · ${esc(o.owner)}</small></div><button data-open="${o.id}">Review →</button></div>`).join('')||'<p>Everything is up to date.</p>'}</div>`;}
 function supplierCard(){const names=listSuppliers();return `<div class="card"><div class="card-heading"><h3>Your supplier desk</h3><button type="button" data-add-supplier-list>Add supplier</button><button data-go="deliveries">Delivery desk ↗</button></div>${names.map(n=>{const nopen=listOrders().filter(o=>active(o)&&o.supplier===n).length;return `<div class="supplier-row"><span class="supplier-mark">${n[0]}</span><div>${n}<small>${productViews[view]==='book'?(n==='Sifrei'?'Israel · fallback supplier':'Book supplier'):esc(CustomOrders.types[productViews[view]])}</small></div><b>${nopen} open orders</b></div><progress class="bar" max="100" value="${Math.max(8,nopen/Math.max(1,listOrders().filter(active).length)*100)}"></progress>`;}).join('')}</div>`;}
@@ -65,6 +67,21 @@ function suggestionsTable(items, heading) {
   return '<h3>' + heading + '</h3><div class="table-wrap"><table><thead><tr>' +
     '<th>Shop order</th><th>Title</th><th>Lehmanns order</th><th>Delivered / ordered</th><th>Shop status</th>' +
     '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
+}
+
+function unmatchedDeliveriesTable(lines) {
+  if (!lines.length) return '';
+  const rows = lines.map(line => {
+    const candidates = line.candidates.map(candidate =>
+      '<div><strong>' + esc(candidate.reference) + '</strong> · ' + esc(labels[candidate.status] || candidate.status) +
+      ' · ' + esc(candidate.orderedQuantity) + ' ordered' +
+      (candidate.title !== line.title ? '<span class="subtext" dir="auto">' + esc(candidate.title) + '</span>' : '') +
+      '<span class="subtext">' + esc(candidate.reason) + '</span></div>').join('');
+    return '<tr><td>' + esc(line.supplierOrder) + '</td><td dir="auto">' + esc(line.title) +
+      '</td><td>' + esc(line.quantity) + '</td><td>' + (candidates || esc(line.reason)) + '</td></tr>';
+  });
+  return '<div class="table-wrap"><table><thead><tr><th>Lehmanns order</th><th>Delivered item</th>' +
+    '<th>Quantity</th><th>Why it was not linked</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
 }
 
 function paintDeliverySuggestions() {
@@ -95,18 +112,22 @@ function paintDeliverySuggestions() {
     const applied = report.items.filter(item => item.confidence === 'applied');
     const exact = report.items.filter(item => item.confidence === 'exact');
     const possible = report.items.filter(item => item.confidence === 'possible');
+    const unmatched = report.unmatched || [];
     body = '<p>' + esc(report.mailCount) + ' delivery emails · ' + esc(report.lineCount) +
       ' item lines · ' + esc(report.unitCount) + ' units · Checked ' + esc(timestamp(deliverySuggestions.checkedAt)) + '</p>';
     if (deliverySuggestions.truncated) body += '<p>Only part of the mailbox search could be checked.</p>';
     if (report.unreadableCount) body += '<p>Emails with missing or unreadable item details: ' + esc(report.unreadableCount) + '.</p>';
     body += suggestionsTable(applied, 'Deliveries recorded automatically') +
-      suggestionsTable(exact, 'Exact delivery matches awaiting a status update') +
-      suggestionsTable(possible, 'Matches that need review');
-    if (!applied.length && !exact.length && !possible.length) {
+      suggestionsTable(exact, 'Exact delivery matches awaiting a status update');
+    if (possible.length || unmatched.length) {
+      body += '<details data-delivery-day="' + esc(report.date || '') + '"><summary>Review delivery matches</summary>' +
+        suggestionsTable(possible, 'Possible shop orders') + unmatchedDeliveriesTable(unmatched) + '</details>';
+    }
+    if (!report.lineCount && !applied.length && !exact.length && !possible.length) {
       body += report.mailCount ? '<p>No customer order matches to show for these delivery emails.</p>' :
         '<p>No Lehmanns delivery confirmations were found in the search period.</p>';
     }
-    if (report.unmatchedCount) body += '<p>Delivery lines without a matching customer order: ' + esc(report.unmatchedCount) + '.</p>';
+    if (!unmatched.length && report.unmatchedCount) body += '<p>Delivery lines without a matching customer order: ' + esc(report.unmatchedCount) + '.</p>';
   }
   if (dates.innerHTML !== dateControl && (!dateControl || !dates.contains(document.activeElement))) dates.innerHTML = dateControl;
   const select = dates.querySelector('select');
@@ -117,7 +138,14 @@ function paintDeliverySuggestions() {
       paintDeliverySuggestions();
     };
   }
-  panel.querySelector('.suggestion-results').innerHTML = body;
+  const results = panel.querySelector('.suggestion-results');
+  if (results.deliveryMarkup !== body) {
+    const previousDay = results.querySelector('details[open]')?.dataset.deliveryDay;
+    results.innerHTML = body;
+    results.deliveryMarkup = body;
+    const disclosure = results.querySelector('details');
+    if (disclosure && disclosure.dataset.deliveryDay === previousDay) disclosure.open = true;
+  }
 }
 
 async function checkDeliverySuggestions() {
@@ -148,19 +176,143 @@ async function go(v){if(areaFor(v)==='team'&&!authUser){if(!await ensureSignedIn
 window.addEventListener('hashchange',()=>{const target=location.hash.slice(1);go(['home','orders','bags','stamps','plates','deliveries','staff','chat','accounts','tasks','inbox','reports'].includes(target)?target:'home');});
 function bindOpen(){document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>showDetail(b.dataset.open));}
 function bindTable(rows){bindOpen();const all=$('#select-all');if(all)all.onchange=()=>{rows.forEach(o=>all.checked?selected.add(o.id):selected.delete(o.id));render();};document.querySelectorAll('[data-select]').forEach(c=>c.onchange=()=>{c.checked?selected.add(c.dataset.select):selected.delete(c.dataset.select);render();});document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;selected.clear();render();});if($('#search'))$('#search').oninput=e=>{const cursor=e.target.selectionStart;query=e.target.value;renderOrders();$('#search').focus();$('#search').setSelectionRange(cursor,cursor);};if($('#supplier-filter'))$('#supplier-filter').onchange=e=>{supplier=e.target.value;selected.clear();render();};if($('#payment-filter'))$('#payment-filter').onchange=e=>{payment=e.target.value;selected.clear();render();};if($('#export'))$('#export').onclick=()=>location.assign('/api/export');if($('#print-selected'))$('#print-selected').onclick=()=>printLabels(orders.filter(o=>selected.has(o.id)));if($('#notify-selected'))$('#notify-selected').onclick=batchNotify;}
-function detailSummary(o){return `<div class="detail-summary">${[['Customer',o.customer],['Supplier',o.supplier||'Not chosen'],['Payment',paymentText(o)],['Contact',o.phone||o.email||'Not entered'],['Notify by',o.channel],['Responsible',o.owner],['Quantity',`${o.quantity} ordered · ${o.received} received`],['Order location',o.location||'Not assigned'],['Order date',date(o.orderedAt)],['Customer needs it by',date(o.neededBy)],['Jewish date',o.neededByJewish||'Not entered']].map(([k,v])=>`<div><small>${k}</small><strong dir="${['Contact','Quantity','Order date'].includes(k)?'ltr':'auto'}">${esc(v)}</strong></div>`).join('')}</div>`;}
-function showDetail(id){currentId=id;const o=orders.find(x=>x.id===id);if(!o)return;$('#detail-dialog').dir='rtl';const a=alertFor(o);$('#detail-content').innerHTML=`<div class="modal-heading"><div><div class="eyebrow">${esc(o.reference)} · ${esc(o.kind.toUpperCase())} ORDER</div><h2>${esc(o.book)}</h2></div><button class="close" data-close="detail-dialog" aria-label="Close">×</button></div><div class="detail-body">${orderChain(o)}${lehmannsEvent(o)}${a?`<p class="hint">${esc(a.task)} · assigned to ${esc(o.owner)}. Record a dispatch confirmation or add a follow-up note.</p>`:''}${o.productType&&o.productType!=='book'?customSummary(o):'<p>'+esc(o.notes)+'</p>'+detailSummary(o)}${o.kind==='Customer'?`<section class="customer-contact"><h3>Notify customer</h3><div class="contact-buttons">${['SMS','WhatsApp','Email'].map(channel=>`<button class="${o.channel===channel?'primary':'secondary'}" data-customer-channel="${channel}" aria-pressed="${o.channel===channel}">${channel}${o.channel===channel?' ✓':''}</button>`).join('')}</div><small>${['SMS','WhatsApp','Email'].includes(o.channel)?'Customer preference: '+esc(o.channel):'No notification preference saved. Choose a channel.'}</small></section>`:''}<div class="detail-actions"><button class="secondary" id="change-order-status">Change status</button>${o.productType==='bag'?`<button class="primary" id="set-bag-price">${o.custom?.customerPrice==null?'Set customer price':'Change customer price'}</button><strong class="detail-bag-price">${esc(bagPriceText(o))}</strong>`:''}${customActions(o)}${o.status==='new'?'<button class="primary" id="place-order">Place order →</button>':''}${o.status==='ordered'?`<button class="secondary" id="dispatch">${o.supplier==='Friedman'?'Record invoice / dispatch':'Record dispatch confirmation'}</button>`:''}${['ordered','dispatched','partial','received'].includes(o.status)?'<button class="secondary" id="receive">Open delivery checklist</button>':''}${['received','notified'].includes(o.status)?`<button class="secondary" id="collect">${o.kind==='Stock'?'Mark shelved':'Mark collected'}</button>`:''}<details class="detail-more"><summary>More options</summary><div><button class="secondary" id="edit-order">Edit details</button><button class="secondary" id="print-one">Print stickers</button><button class="secondary" id="draft-email">Draft supplier email</button></div></details></div><div id="detail-work"></div><details class="order-history"><summary>History & notes</summary><div class="timeline">${[...o.history].reverse().map(h=>`<div class="event"><p>${esc(h.text)}</p><small>${timestamp(h.at)} · ${esc(h.by)}</small></div>`).join('')}</div><form id="note-form"><label class="field-label">Add a follow-up note<textarea class="note-input" name="note" required placeholder="Supplier reply, customer request, next step…"></textarea></label><button class="secondary" type="submit">Add note</button></form></details></div>`;
-if((o.productType||'book')==='book')bookTextDirection($('#detail-dialog'));if(!$('#detail-dialog').open)$('#detail-dialog').showModal();bindClose();
-document.querySelectorAll('[data-customer-channel]').forEach(button=>button.onclick=()=>customerMessage(o,button.dataset.customerChannel));const bind=(id,fn)=>{if($(id))$(id).onclick=fn;};
-bind('#place-order',()=>{$('#detail-work').innerHTML=`<form id="place-form" class="card"><label class="field-label">Supplier<select class="note-input" name="supplier" required><option value="">Choose supplier</option>${supplierNames().map(s=>`<option ${o.supplier===s?'selected':''}>${esc(s)}</option>`).join('')}</select></label><p>Record this only after you have sent the order. This button does not email the supplier.</p><button class="primary">Record placed order</button></form>`;attachSupplierAdders($('#place-form'));$('#place-form').onsubmit=async e=>{e.preventDefault();await update(o,'order',{supplier:new FormData(e.target).get('supplier')});};});
-document.querySelectorAll('[data-custom-action]').forEach(b=>b.onclick=()=>update(o,b.dataset.customAction));bind('#dispatch',()=>update(o,'dispatch'));
-bind('#change-order-status',()=>manualStatusForm(o));bind('#set-bag-price',()=>setBagPrice(o));bind('#receive',()=>openOrderDelivery(o));bind('#edit-order',()=>editForm(o));bind('#print-one',()=>printLabels([o]));bind('#draft-email',()=>draftForm(o));bind('#notify-one',()=>notificationPreview([o]));bind('#collect',()=>update(o,'collect'));$('#note-form').onsubmit=async e=>{e.preventDefault();await update(o,'note',{note:new FormData(e.target).get('note')});};
+function detailFacts(rows) {
+  return rows.filter(([,value])=>value!==undefined && value!==null && value!=='').map(([label,value])=>
+    `<div><dt>${esc(label)}</dt><dd dir="auto">${esc(value)}</dd></div>`
+  ).join('');
+}
+
+function detailSummary(o) {
+  const fields=[['Supplier',o.supplier || 'Not chosen'],['Assigned to',o.owner],['Phone',o.phone],
+    ['Email',o.email],['Preferred contact',o.channel],['ISBN / product code',o.isbn],['Received quantity',o.received],
+    ['Ordered on',o.orderedAt && date(o.orderedAt)],['Needed by',o.neededBy && date(o.neededBy)],['Jewish date',o.neededByJewish]];
+  return `<dl class="order-facts">${detailFacts(fields)}</dl>${o.notes?`<p class="order-notes" dir="auto">${esc(o.notes)}</p>`:''}`;
+}
+
+function detailActions(o) {
+  const ready=['received','notified'].includes(o.status);
+  const manualSupplier = !['lehmanns','lehmans'].includes((o.supplier||'').trim().toLowerCase()) ||
+    (o.productType||'book')!=='book' || o.kind!=='Customer';
+  const actions=[];
+  if (ready) {
+    if (needsCollectionPayment(o)) actions.push(['mark-paid','Mark paid in full']);
+    else actions.push(['collect',o.kind==='Stock'?'Mark shelved':'Mark collected']);
+  }
+  if (o.productType==='bag') actions.push(['set-bag-price',o.custom?.customerPrice==null?'Set customer price':'Change customer price']);
+  if (o.status==='new') actions.push(['place-order','Record placed order']);
+  if (o.status==='ordered') actions.push(['dispatch',o.supplier==='Friedman'?'Record invoice / dispatch':'Record dispatch']);
+  if (['ordered','dispatched','partial','received'].includes(o.status)) actions.push(['receive','Open delivery checklist']);
+  let primary='';
+  if (ready) primary=actions[0][0];
+  else if (o.status!=='collected' && o.productType==='bag' && o.custom?.customerPrice==null) primary='set-bag-price';
+  else if (o.status==='new') primary='place-order';
+  else if (o.status==='partial' || (o.status==='dispatched' && manualSupplier)) primary='receive';
+  else if (o.status==='ordered' && manualSupplier) primary='dispatch';
+  const button=([id,label])=>`<button type="button" class="${id===primary?'primary':'secondary'}" id="${id}">${esc(label)}</button>`;
+  const next=actions.find(([id])=>id===primary);
+  return {primary:next?button(next):'',other:actions.filter(([id])=>id!==primary).map(button).join('')};
+}
+
+function customerContact(o) {
+  if (o.kind!=='Customer') return '';
+  const channels=['SMS','WhatsApp','Email'];
+  return `<details class="order-disclosure"><summary>Contact customer</summary><div class="order-section-content" data-actions><div class="contact-buttons">${channels.map(c=>`<button type="button" class="secondary" data-customer-channel="${c}" aria-pressed="false">${c}</button>`).join('')}</div>${channels.includes(o.channel)?`<p class="order-caption">Preferred channel · ${esc(o.channel)}</p>`:''}</div></details>`;
+}
+
+function showDetail(id) {
+  currentId=id;
+  const o=orders.find(order=>order.id===id);
+  if (!o) return;
+  const dialog=$('#detail-dialog');
+  dialog.dir='ltr';
+  dialog.setAttribute('aria-labelledby','order-detail-title');
+  const ready=['received','notified'].includes(o.status);
+  const closed=o.status==='collected';
+  const stage=closed && o.kind==='Stock'?'Shelved':o.status==='notified'?'Ready for collection':DeliveryChain.stage(o).text;
+  const actions=detailActions(o);
+  const alert=closed?null:alertFor(o);
+  const fields=[[o.kind==='Stock'?'Stock order':'Customer',o.customer],['Quantity',o.quantity],
+    ['Pickup location',o.location||'Not assigned'],['Payment',paymentText(o)]];
+  const help=ready
+    ? (needsCollectionPayment(o)?'Record full payment first. Then mark the order collected.':o.kind==='Stock'?'Mark shelved after putting the items on the shelf.':'Mark collected when the customer takes the order.')
+    : alert?alert.task:'';
+  const contact=customerContact(o);
+  const custom=o.productType && o.productType!=='book';
+  const supplierEvidence=lehmannsEvent(o);
+  const stageFromEmail=({ordered:'ordered',dispatched:'dispatched',delivered:'received'})[o.lehmanns?.stage]===o.status &&
+    o.manualStatus?.status!==o.status;
+  $('#detail-content').innerHTML=`
+    <div class="order-detail">
+      <header class="order-detail-heading">
+        <div><p class="order-ref">${esc(o.reference)} · ${o.kind==='Stock'?'Stock order':'Customer order'}</p><h2 id="order-detail-title" dir="auto">${esc(o.book)}</h2></div>
+        <button type="button" class="close" data-close="detail-dialog" aria-label="Close order">×</button>
+      </header>
+      <div class="order-detail-body">
+        <section class="order-stage ${ready||closed?'order-stage-ready':''}" aria-label="Order status" data-actions>
+          <div class="order-stage-row"><div><span class="order-caption">Status</span><h3>${esc(stage)}</h3></div>${actions.primary}</div>
+          ${help?`<p>${esc(help)}</p>`:''}${stageFromEmail?supplierEvidence:''}
+        </section>
+        <dl class="order-facts order-counter-facts">${detailFacts(fields)}</dl>
+        ${closed?'':contact}
+        <details class="order-disclosure"><summary>Order details</summary><div class="order-section-content" data-actions>
+          ${custom?customSummary(o):detailSummary(o)}
+          <button type="button" class="secondary" id="edit-order">Edit details</button>
+        </div></details>
+        <details class="order-disclosure"><summary>History &amp; notes</summary><div class="order-section-content">
+          ${stageFromEmail?'':supplierEvidence}
+          <div class="timeline">${[...(o.history||[])].reverse().map(h=>`<div class="event"><p dir="auto">${esc(h.text)}</p><small>${esc(timestamp(h.at))} · ${esc(h.by)}</small></div>`).join('')}</div>
+          <form id="note-form"><label class="field-label">Add a note<textarea class="note-input" dir="auto" name="note" required></textarea></label><button class="secondary" type="submit">Save note</button></form>
+        </div></details>
+        <details class="order-disclosure"><summary>More actions</summary><div class="order-section-content" data-actions><div class="order-secondary-actions">
+          ${actions.other}${customActions(o)}
+          <button type="button" class="secondary" id="print-one">Print stickers</button>
+          <button type="button" class="secondary" id="draft-email">Draft supplier email</button>
+          <button type="button" class="secondary" id="change-order-status">Change status manually</button>
+        </div>${closed?contact:''}</div></details>
+        <div id="detail-work"></div>
+      </div>
+    </div>`;
+  if (!dialog.open) dialog.showModal();
+  bindClose();
+  function bindWork(selector, open) {
+    const button=dialog.querySelector(selector);
+    if (!button) return;
+    button.onclick=()=>{
+      const work=$('#detail-work');
+      button.closest('[data-actions]').append(work);
+      work.replaceChildren();
+      open();
+      if (work.firstElementChild && document.activeElement===button) {
+        work.firstElementChild.tabIndex=-1;
+        work.firstElementChild.focus();
+      }
+    };
+  }
+  dialog.querySelectorAll('[data-customer-channel]').forEach(button=>
+    bindWork('[data-customer-channel="'+button.dataset.customerChannel+'"]',()=>customerMessage(o,button.dataset.customerChannel)));
+  const bind=(selector,handler)=>{const button=dialog.querySelector(selector);if(button) button.onclick=handler;};
+  bindWork('#place-order',()=>{
+    $('#detail-work').innerHTML=`<form id="place-form" class="card"><label class="field-label">Supplier<select class="note-input" name="supplier" required><option value="">Choose supplier</option>${supplierNames().map(s=>`<option ${o.supplier===s?'selected':''}>${esc(s)}</option>`).join('')}</select></label><p>Record the order after placing it with your supplier.</p><button class="primary">Save as ordered</button></form>`;
+    attachSupplierAdders($('#place-form'));
+    $('#place-form').onsubmit=async e=>{e.preventDefault();await update(o,'order',{supplier:new FormData(e.target).get('supplier')});};
+  });
+  dialog.querySelectorAll('[data-custom-action]').forEach(b=>b.onclick=()=>update(o,b.dataset.customAction));
+  bind('#dispatch',()=>update(o,'dispatch'));
+  bind('#receive',()=>openOrderDelivery(o));
+  bind('#mark-paid',()=>update(o,'edit',{payment:'Paid'}));
+  bind('#collect',()=>update(o,'collect'));
+  bind('#print-one',()=>printLabels([o]));
+  bindWork('#change-order-status',()=>manualStatusForm(o));
+  bindWork('#set-bag-price',()=>setBagPrice(o));
+  bindWork('#edit-order',()=>editForm(o));
+  bindWork('#draft-email',()=>draftForm(o));
+  $('#note-form').onsubmit=async e=>{e.preventDefault();await update(o,'note',{note:new FormData(e.target).get('note')});};
 }
 async function update(o,action,extra={}){try{const updated=await api('/api/orders/'+o.id,{action,version:o.version,...extra});await load();render();showDetail(updated.id);toast('Order saved');return true;}catch(e){toast(e.message);if(e.message.includes('Another employee')){await load();render();showDetail(o.id);}return false;}}
-function editForm(o){if(o.productType&&o.productType!=='book')return openCustomSheet(o.productType,o);$('#detail-work').innerHTML=`<form id="edit-form" class="card"><h3>Edit order details</h3><div class="form-grid">${['customer','book','phone','email','owner','isbn'].map(k=>`<label>${k[0].toUpperCase()+k.slice(1)}<input name="${k}" value="${esc(o[k])}" ${['customer','book','owner'].includes(k)?'required':''} ${k==='email'?'type="email"':''}></label>`).join('')}<label>Pickup location${pickupSelect(o.location)}</label><label>Quantity<input name="quantity" type="number" min="1" max="10000" value="${o.quantity}" required></label>${paymentBox(o)}<label>Notify by<select name="channel">${['SMS','WhatsApp','Email','None'].map(c=>`<option ${c===o.channel?'selected':''}>${c}</option>`).join('')}</select></label>${customEditFields(o)}<label class="wide">Notes<textarea name="notes">${esc(o.notes)}</textarea></label></div><p class="hint">Employee names are assignments in this sample workspace, not authenticated user identities.</p><button class="primary">Save changes</button></form>`;if((o.productType||'book')==='book')bookTextDirection($('#edit-form'));bindPaymentBox($('#edit-form'));bindOrderSuggestions($('#edit-form'));$('#edit-form').onsubmit=async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.target));data.quantity=Number(data.quantity);data.depositAmount=Number(data.depositAmount||(data.payment==='Paid'?o.depositAmount:0)||0);if(o.productType&&o.productType!=='book')readCustomForm(e.target,data);await update(o,'edit',data);};}
+function editForm(o){if(o.productType&&o.productType!=='book')return openCustomSheet(o.productType,o);$('#detail-work').innerHTML=`<form id="edit-form" class="card"><h3>Edit order details</h3><div class="form-grid">${['customer','book','phone','email','owner','isbn'].map(k=>`<label>${k[0].toUpperCase()+k.slice(1)}<input name="${k}" value="${esc(o[k])}" ${['customer','book','owner'].includes(k)?'required':''} ${k==='email'?'type="email"':''}></label>`).join('')}<label>Pickup location${pickupSelect(o.location)}</label><label>Quantity<input name="quantity" type="number" min="1" max="10000" value="${o.quantity}" required></label>${paymentBox(o)}<label>Notify by<select name="channel">${['SMS','WhatsApp','Email','None'].map(c=>`<option ${c===o.channel?'selected':''}>${c}</option>`).join('')}</select></label>${customEditFields(o)}<label class="wide">Notes<textarea name="notes">${esc(o.notes)}</textarea></label></div><button class="primary">Save changes</button></form>`;if((o.productType||'book')==='book')bookTextDirection($('#edit-form'));bindPaymentBox($('#edit-form'));bindOrderSuggestions($('#edit-form'));$('#edit-form').onsubmit=async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.target));data.quantity=Number(data.quantity);data.depositAmount=Number(data.depositAmount||(data.payment==='Paid'?o.depositAmount:0)||0);if(o.productType&&o.productType!=='book')readCustomForm(e.target,data);await update(o,'edit',data);};}
 function manualStatusForm(o){$('#detail-work').innerHTML=`<form id="manual-status-form" class="card"><h3>Change order status</h3><label class="field-label">Status<select class="note-input" name="status" required>${[['ordered','Ordered'],['dispatched','On the way'],['received','Here in the shop']].map(([value,label])=>`<option value="${value}" ${o.status===value?'selected':''}>${label}</option>`).join('')}</select></label><label class="field-label">Changed by<input class="note-input" name="worker" value="${esc(authUser?.name||'')}" placeholder="Your name" required maxlength="100"></label><p>This changes the order status. Saved invoice counts and delivery reports stay as they are.</p><button class="primary">Save status</button></form>`;$('#manual-status-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);await update(o,'status',{status:f.get('status'),worker:f.get('worker')});};}
 function draftForm(o){if(o.productType&&o.productType!=='book')return customDraft(o);const subject=o.reference+' — Supplier follow-up';const text=DeliveryChain.supplierFollowup(o);
-$('#detail-work').innerHTML=`<section class="card"><h3>Supplier email draft</h3><p>Review before sending. Gmail is not connected; this draft stays on this screen.</p><label class="field-label">Subject<input class="note-input" dir="ltr" id="draft-subject" value="${esc(subject)}"></label><label class="field-label">Message<textarea class="note-input" dir="ltr" id="draft-body" rows="12">${esc(text)}</textarea></label><label class="field-label">Damage photo (optional)<input id="damage-photo" type="file" accept="image/*" capture="environment"></label><img id="photo-preview" class="photo-preview" alt="Damage photo preview" hidden><p class="photo-note">Photo preview only: not uploaded, saved or attached to Gmail in this version.</p><button class="secondary" id="copy-draft">Copy draft</button></section>`;$('#copy-draft').onclick=async()=>{try{await navigator.clipboard.writeText($('#draft-subject').value+'\n\n'+$('#draft-body').value);toast('Draft copied. Attach the photo yourself when sending.');}catch{toast('Select the draft text to copy it.');}};let objectUrl;$('#damage-photo').onchange=e=>{const file=e.target.files[0];if(!file)return;if(!file.type.startsWith('image/'))return toast('Choose an image file.');if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=URL.createObjectURL(file);$('#photo-preview').src=objectUrl;$('#photo-preview').hidden=false;};}
+$('#detail-work').innerHTML=`<section class="card"><h3>Supplier email draft</h3><p>Copy this draft if you want to email the supplier.</p><label class="field-label">Subject<input class="note-input" dir="ltr" id="draft-subject" value="${esc(subject)}"></label><label class="field-label">Message<textarea class="note-input" dir="ltr" id="draft-body" rows="12">${esc(text)}</textarea></label><label class="field-label">Damage photo (optional)<input id="damage-photo" type="file" accept="image/*" capture="environment"></label><img id="photo-preview" class="photo-preview" alt="Damage photo preview" hidden><p class="photo-note">Photo preview only: not uploaded, saved or attached to Gmail in this version.</p><button class="secondary" id="copy-draft">Copy draft</button></section>`;$('#copy-draft').onclick=async()=>{try{await navigator.clipboard.writeText($('#draft-subject').value+'\n\n'+$('#draft-body').value);toast('Draft copied. Attach the photo yourself when sending.');}catch{toast('Select the draft text to copy it.');}};let objectUrl;$('#damage-photo').onchange=e=>{const file=e.target.files[0];if(!file)return;if(!file.type.startsWith('image/'))return toast('Choose an image file.');if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=URL.createObjectURL(file);$('#photo-preview').src=objectUrl;$('#photo-preview').hidden=false;};}
 function customerMessagingUrl(channel, recipient, message) {
   let phone = recipient.trim().replace(/[\s().-]/g, '');
   if (phone.startsWith('00')) phone = '+' + phone.slice(2);
@@ -193,7 +345,7 @@ if(openMessage)openMessage.onclick=async()=>{
 };
 $('#copy-customer-message').onclick=async()=>{const subject=$('#customer-message-subject')?.value;try{await navigator.clipboard.writeText((subject?'Subject: '+subject+'\n\n':'')+$('#customer-message-body').value);toast('Message copied. No message sent; order status unchanged.');}catch{toast('Select and copy the message text.');}};$('#customer-message').scrollIntoView({block:'nearest',behavior:'smooth'});}
 function notificationPreview(rows){const ready=rows.filter(o=>o.status==='received'&&o.kind==='Customer');const destination=$('#detail-dialog').open?$('#detail-work'):null;const html=`<section class="card"><h3>Batch notification · simulation</h3><p>${ready.length} ready customer order(s). ${rows.length-ready.length} selected order(s) not eligible.</p><p class="hint">No SMS, WhatsApp or email will be sent. This tests the workflow only; missing contact details do not block this simulation.</p>${ready.map(o=>`<div class="follow-item"><div><strong>${esc(o.customer)} · ${esc(o.channel)}</strong><small>Hi ${esc(o.customer)}, your order ${esc(o.reference)} is ready for collection at ${esc(o.location||'the shop')}. Thank you!</small></div></div>`).join('')}<button class="primary" id="confirm-simulation" ${!ready.length?'disabled':''}>Record ${ready.length} sample notification(s)</button></section>`;
-if(destination)destination.innerHTML=html;else{$('#detail-content').innerHTML=`<div class="modal-heading"><h2>Notify customers</h2><button class="close" data-close="detail-dialog" aria-label="Close">×</button></div><div class="detail-body">${html}</div>`;$('#detail-dialog').showModal();bindClose();}
+if(destination)destination.innerHTML=html;else{$('#detail-content').innerHTML=`<div class="modal-heading"><h2 id="order-detail-title">Notify customers</h2><button class="close" data-close="detail-dialog" aria-label="Close">×</button></div><div class="detail-body">${html}</div>`;$('#detail-dialog').showModal();bindClose();}
 $('#confirm-simulation').onclick=async e=>{e.target.disabled=true;let n=0;try{for(const o of ready){await api('/api/orders/'+o.id,{action:'notify',version:o.version});n++;}await load();selected.clear();render();$('#detail-dialog').close();toast(`${n} sample notifications recorded. No messages were sent.`);}catch(err){await load();render();$('#detail-dialog').close();toast(`${n} recorded. ${err.message}`);}};
 }
 function batchNotify(){notificationPreview(orders.filter(o=>selected.has(o.id)));}
