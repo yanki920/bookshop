@@ -4,6 +4,8 @@ import {startBackups} from './deployment/backups.mjs';
 import ShopCatalog from './shop-catalog.js';
 import {extractInvoice} from './invoice-extract.mjs';
 import CustomOrders from './custom-orders.js';
+import {deleteOrder} from './hosted/delete-order.mjs';
+import {applyOrderFields,checkErplyCode,fields} from './hosted/orders.mjs';
 import DeliveryModel from './delivery-model.js';
 import DeliveryChain from './delivery-chain.js';
 import TeamModel from './team-model.js';
@@ -49,7 +51,8 @@ const invoiceRows=()=>db.prepare('SELECT document FROM invoices ORDER BY rowid D
 const saveInvoice=o=>db.prepare('INSERT OR REPLACE INTO invoices VALUES (?,?)').run(o.id,JSON.stringify(o));
 if(seedSamples&&!db.prepare('SELECT count(*) AS n FROM invoices').get().n)DeliveryModel.samples().forEach(saveInvoice);
 if(seedSamples&&!invoiceRows().some(o=>o.id==='invoice-label-demo')){saveInvoice(DeliveryModel.samples().find(o=>o.id==='invoice-label-demo'));storeAllocations(DeliveryModel.allocationSamples().find(a=>a.invoiceId==='invoice-label-demo'));}
-const all=()=>db.prepare('SELECT document FROM orders ORDER BY rowid DESC').all().map(r=>JSON.parse(r.document));
+const orderDocuments=()=>db.prepare('SELECT document FROM orders ORDER BY rowid DESC').all().map(r=>JSON.parse(r.document));
+const all=()=>orderDocuments().filter(o=>!o.deleted);
 const save=o=>db.prepare('INSERT OR REPLACE INTO orders VALUES (?,?)').run(o.id,JSON.stringify(o));
 function applyInvoiceChain(invoice,allocation,at,worker){const outcome=DeliveryChain.reconcile(invoice,allocation,all(),at,worker);let team=teamState();for(const order of outcome.orders.filter(o=>outcome.changed.includes(o.id))){save(order);team=CustomOrders.syncTask(team,order,at);}saveTeam(team);storeAllocations(outcome.allocation);invoice.linkedOrdersUpdated=outcome.changed.length;invoice.linkedOrderCount=new Set(outcome.allocation.rows.filter(r=>r.orderId).map(r=>r.orderId)).size;saveInvoice(invoice);return outcome.allocation;}
 const now=()=>new Date().toISOString();
@@ -80,7 +83,7 @@ if(typeof o.supplier!=='string'||o.supplier.length>200||/[\r\n]/.test(o.supplier
 for(const k of ['phone','email','isbn','notes','location'])if(typeof o[k]!=='string'||o[k].length>4000)throw Error('Invalid '+k);
 if(o.kind==='Customer'&&o.channel==='SMS'&&o.phone&&!/^\+?[\d ()-]{6,30}$/.test(o.phone))throw Error('Please check the phone number.');
 }
-const fields=['customer','book','owner','quantity','kind','channel','payment','supplier','phone','email','isbn','notes','location','productType','custom','neededBy','neededByJewish','depositAmount'];
+
 const server=http.createServer(async(req,res)=>{
 const send=(code,value)=>{res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));};
 try{
@@ -152,15 +155,31 @@ if(url.pathname==='/api/invoices'){
 const invoiceMatch=url.pathname.match(/^\/api\/invoices\/([\w-]+)$/);
 if(invoiceMatch){const existing=invoiceRows().find(o=>o.id===invoiceMatch[1]);if(!existing)return send(404,{error:'Invoice not found.'});const invoice=DeliveryModel.update(existing,input,now());const assigned=DeliveryChain.plan(existing,allocationRows().find(a=>a.invoiceId===invoice.id),all(),allocationRows());db.exec('BEGIN');try{applyInvoiceChain(invoice,assigned,now(),input.worker);db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}return send(200,invoice);}
 if(url.pathname==='/api/orders'){
-const o=Object.fromEntries(fields.map(k=>[k,input[k]]));Object.assign(o,CustomOrders.normalize(o),CustomOrders.normalizePayment(o));valid(o);
-const existing=all();o.id=randomUUID();o.reference=`TF-${Math.max(1040,...existing.map(x=>Number(x.reference.slice(3))))+1}`;o.status='new';o.createdAt=now();o.orderedAt=null;o.dispatchedAt=null;o.receivedAt=null;o.received=0;o.damaged=0;o.version=1;o.history=[{at:now(),text:'Order created',by:o.owner}];const next=CustomOrders.syncTask(teamState(),o,now());db.exec('BEGIN');try{save(o);saveTeam(next);rememberSupplier(o.supplier,o.productType||'book');db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}return send(201,o);
+checkErplyCode(input);const o=Object.fromEntries(fields.map(k=>[k,input[k]]));Object.assign(o,CustomOrders.normalize(o),CustomOrders.normalizePayment(o));valid(o);
+const existing=orderDocuments();o.id=randomUUID();o.reference=`TF-${Math.max(1040,...existing.map(x=>Number(x.reference.slice(3))))+1}`;o.status='new';o.createdAt=now();o.orderedAt=null;o.dispatchedAt=null;o.receivedAt=null;o.received=0;o.damaged=0;o.version=1;o.history=[{at:now(),text:'Order created',by:o.owner}];const next=CustomOrders.syncTask(teamState(),o,now());db.exec('BEGIN');try{save(o);saveTeam(next);rememberSupplier(o.supplier,o.productType||'book');db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}return send(201,o);
 }
 const match=url.pathname.match(/^\/api\/orders\/([\w-]+)$/);if(!match)return send(404,{error:'Not found.'});
 const row=db.prepare('SELECT document FROM orders WHERE id=?').get(match[1]);if(!row)return send(404,{error:'Order not found.'});
 const o=JSON.parse(row.document);
+if(input.action==='delete'){
+  db.exec('BEGIN IMMEDIATE');
+  try{
+    const current=JSON.parse(db.prepare('SELECT document FROM orders WHERE id=?').get(o.id).document);
+    const changes=deleteOrder(current,input.version,allocationRows(),invoiceRows(),teamState(),now());
+    if(changes){
+      save(changes.marker);
+      changes.allocations.forEach(storeAllocations);
+      changes.invoices.forEach(saveInvoice);
+      if(changes.team)saveTeam(changes.team);
+    }
+    db.exec('COMMIT');
+  }catch(error){db.exec('ROLLBACK');throw error;}
+  return send(200,{deleted:true,id:o.id});
+}
+if(o.deleted)return send(404,{error:'Order not found.'});
 if(input.version!==o.version)return send(409,{error:'Another employee updated this order. Reload and try again.'});
 let note='';
-if(input.action==='edit'){for(const k of fields)if(k in input)o[k]=input[k];Object.assign(o,CustomOrders.normalize(o),CustomOrders.normalizePayment(o));valid(o);if(o.quantity<o.received+o.damaged)throw Error('Quantity cannot be lower than goods already checked in.');note='Order details updated';}
+if(input.action==='edit'){applyOrderFields(o,input);Object.assign(o,CustomOrders.normalize(o),CustomOrders.normalizePayment(o));valid(o);if(o.quantity<o.received+o.damaged)throw Error('Quantity cannot be lower than goods already checked in.');note=CustomOrders.editHistoryText(JSON.parse(row.document),o,fields);}
 else if(input.action==='status'){note=CustomOrders.changeStatus(o,input.status,input.worker,now());}
 else if(input.action==='price'){note=CustomOrders.setPrice(o,input.customerPrice);}
 else if(input.action==='order'){if(o.status!=='new')throw Error('This order is already placed.');if(!input.supplier)throw Error('Choose a supplier.');o.supplier=input.supplier;valid(o);o.status='ordered';o.orderedAt=now();note=`Order placed with ${o.supplier}`;}

@@ -34,6 +34,12 @@ r=await request('/api/orders',{...input,quantity:-1});assert.equal(r.status,400)
 const hidden=await fetch(base+'/.data/orders.sqlite');assert.equal(hidden.status,404);
 const cross=await fetch(base+'/api/orders',{method:'POST',headers:{Origin:'https://other.example','Content-Type':'application/json'},body:JSON.stringify(input)});assert.equal(cross.status,403);
 r=await request('/api/export');assert.ok(r.data.orders.some(x=>x.id===id));
+assert.equal((await update('delete',{version:o.version-1})).status,409);
+assert.deepEqual((await update('delete')).data,{deleted:true,id});
+assert.deepEqual((await update('delete')).data,{deleted:true,id});
+await stop();await start();
+assert.ok(!(await request('/api/orders')).data.some(record=>record.id===id));
+assert.equal((await update('note',{note:'Stale screen'})).status,404);
 let damaged=(await request('/api/orders',{...input,quantity:1})).data;
 const change=async(action,extra={})=>{const result=await request('/api/orders/'+damaged.id,{action,version:damaged.version,...extra});assert.equal(result.status,200);damaged=result.data;};
 await change('order',{supplier:'Friedman'});await change('receive',{received:0,damaged:1,location:''});assert.equal(damaged.status,'partial');await change('receive',{received:1,damaged:0,location:'B3'});assert.equal(damaged.status,'received');

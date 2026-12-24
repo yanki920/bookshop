@@ -25,3 +25,19 @@ test('upstream errors never echo credentials or session data',async()=>{
  const network=createErplyClient({env,fetcher:async()=>{throw Error(env.ERPLY_PASSWORD)}});
  await assert.rejects(()=>network.authenticate(),e=>!e.message.includes(env.ERPLY_PASSWORD));
 });
+
+test('article and barcode lookup keep leading zeroes and distinct editions',async()=>{
+ const product={productID:71,name:'Edition A',code:'00123',code2:'1234567890123'};
+ const alternate={productID:72,name:'Edition B',code:'SECOND',code2:'00123'};
+ const requests=[];
+ const client=createErplyClient({env,fetcher:async(_url,{body})=>{
+  const params=Object.fromEntries(body);
+  requests.push(params);
+  const records=params.request==='verifyUser'?[{sessionKey:'sample'}]:[product,alternate,{productID:73,code:'123'}];
+  return {ok:true,json:async()=>({status:{responseStatus:'ok'},records})};
+ }});
+ const matches=await client.searchProducts('00123',1,true);
+ assert.deepEqual(matches.map(row=>row.id),[71,72]);
+ assert.deepEqual(requests.slice(1).map(row=>row.code??row.code2),['00123','00123']);
+ assert.ok(requests.slice(1).every(row=>row.request==='getProducts' && !row.searchName));
+});

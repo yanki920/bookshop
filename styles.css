@@ -41,6 +41,22 @@ body{font-size:16px}p{font-size:15px;line-height:1.6}h1{font-size:42px}h2{font-s
 .order-stage { background: #f3f5f8; border-radius: 9px; padding: 15px 18px; }
 .order-stage-ready { background: #eff5ee; }
 .order-stage-row { display: flex; justify-content: space-between; gap: 16px; align-items: center; }
+.order-stage-buttons, .order-heading-actions, .order-confirm-actions, .quick-status-options {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+}
+.order-heading-actions { flex-shrink: 0; }
+.order-delete-link, .list-change-status { background: transparent; font: inherit; font-size: 13px; padding: 6px; }
+.order-delete-link { color: #963d32; min-height: 40px; }
+.list-change-status { color: var(--green); text-decoration: underline; text-underline-offset: .17em; }
+.order-delete-link:hover, .list-change-status:hover { text-decoration: underline; }
+.quick-status-options { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.quick-status-options [aria-current] { border-color: var(--green); color: var(--green); background: #e8f0e8; opacity: 1; }
+dialog.order-delete-dialog { direction: ltr; text-align: start; width: min(420px,94vw); padding: 24px; }
+.order-delete-dialog h2 { text-align: start; margin: 0; font-size: 21px; }
+.order-delete-dialog p { overflow-wrap: anywhere; }
+.order-confirm-actions { justify-content: flex-end; margin-top: 16px; }
+.order-confirm-actions button { width: auto; min-height: 44px; margin: 0; }
+.order-delete-confirm { color: white; background: #963d32; padding: 8px 14px; border-radius: 7px; }
 .order-stage h3 { margin: 2px 0 0; font-size: 21px; color: var(--ink); }
 .order-stage-row .primary { flex: none; width: auto; margin: 0; font-size: 15px; min-height: 44px; }
 .order-stage p, .order-stage .subtext { margin: 8px 0 0; font-size: 14px; line-height: 1.45; color: #405b4a; }
@@ -91,6 +107,9 @@ body{font-size:16px}p{font-size:15px;line-height:1.6}h1{font-size:42px}h2{font-s
   .order-stage { padding: 13px; }
   .order-stage-row { align-items: flex-start; flex-direction: column; gap: 10px; }
   .order-stage-row .primary { width: 100%; }
+  .order-stage-buttons { width: 100%; align-items: stretch; }
+  .order-stage-buttons button { flex: 1 1 125px; }
+  .order-heading-actions { gap: 2px; }
   .order-counter-facts { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
 /* Customer sticker stock: exactly 60 × 30 mm, including padding. */

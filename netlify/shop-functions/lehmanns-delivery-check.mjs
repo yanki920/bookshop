@@ -4,6 +4,7 @@ import {deliverySnapshotFromEvents} from '../../hosted/delivery-suggestions.mjs'
 import {saveDeliveryScan} from '../../hosted/delivery-scan-cache.mjs';
 import {scanLehmannsStatusEvents} from '../../hosted/lehmanns-order-events.mjs';
 import {reconcileLehmanns} from '../../hosted/lehmanns-reconcile.mjs';
+import {attachArchivedSkus} from '../../hosted/lehmanns-sku-history.mjs';
 
 export const config = {schedule: '*/15 * * * *'};
 const checkpointId = 'lehmanns-status-scan-v1';
@@ -11,13 +12,16 @@ const checkpointId = 'lehmanns-status-scan-v1';
 export async function updateFromLehmannsMail(store, gmail) {
   const previous = await store.get('meta', checkpointId);
   const scan = await scanLehmannsStatusEvents(gmail, previous?.scan);
+  scan.skuHistory=previous?.scan?.skuHistory??[];
   let changedOrders = 0;
   // An unseen email may refer to a second purchase of the same title. Only a
   // complete scan can establish that a supplier order matches unambiguously.
   if (!scan.truncated) {
-    const result = await reconcileLehmanns(store, scan.events);
+    const enriched=await attachArchivedSkus(gmail,scan.events,await store.list('orders'),scan.skuHistory);
+    scan.skuHistory=enriched.cache;
+    const result = await reconcileLehmanns(store, enriched.events);
     changedOrders = new Set(result.applied.map(item => item.reference)).size;
-    await saveDeliveryScan(store, deliverySnapshotFromEvents(scan));
+    await saveDeliveryScan(store, deliverySnapshotFromEvents({...scan,events:enriched.events}));
   }
   await store.transaction(['meta'], tx => {
     const current = tx.get('meta', checkpointId);

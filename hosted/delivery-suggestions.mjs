@@ -1,4 +1,5 @@
 import {LEHMANNS_DELIVERY_SENDER,parseLehmannsDelivery} from './lehmanns-delivery-parser.mjs';
+import {codeComparison} from './lehmanns-item-codes.mjs';
 
 const mailbox = 'tiferesjudaica@gmail.com';
 const query = 'newer_than:14d from:'+LEHMANNS_DELIVERY_SENDER+' subject:"has been delivered"';
@@ -42,11 +43,13 @@ function reviewReason(supplied, shop, quantity) {
 }
 
 function unmatchedLine(books, shipment, line, title) {
-  const exact = books.filter(book => book.title === title);
+  const identified=books.filter(book=>codeComparison(line.codes,book.order)==='match');
+  const exact = identified.length?identified:books.filter(book => book.title === title);
   const relevant = exact.length ? exact : books.filter(book => looksSimilar(title,book.title));
   const candidates = relevant.map(book => {
     const {order} = book;
     const reasons = [reviewReason(title,book,line.quantity)];
+    if (codeComparison(line.codes,order)==='conflict') reasons.push('The item code differs from the code on the order.');
     if (arrived.has(order.status) || Number(order.received) >= Number(order.quantity)) {
       reasons.push('Receipt is already recorded. Its link to this shipment is unconfirmed.');
     } else if (Date.parse(order.createdAt) > shipment.receivedAt) {
@@ -90,8 +93,10 @@ export function compareDeliveries(scan, orders) {
         continue;
       }
       const available = books.filter(({order}) => !(Date.parse(order.createdAt) > shipment.receivedAt || Date.parse(order.orderedAt) > shipment.receivedAt));
-      const exact = available.filter(book => book.title === title);
-      const candidates = (exact.length ? exact : available.filter(book => looksSimilar(title,book.title)))
+      const identified=available.filter(book=>codeComparison(line.codes,book.order)==='match');
+      const compatible=available.filter(book=>codeComparison(line.codes,book.order)!=='conflict');
+      const exact = identified.length?identified:compatible.filter(book => book.title === title);
+      const candidates = (exact.length ? exact : compatible.filter(book => looksSimilar(title,book.title)))
         .filter(({order}) => open.has(order.status) && Number(order.quantity) > Number(order.received ?? 0));
       if (!candidates.length) {
         day.unmatched.push(unmatchedLine(books,shipment,line,title));
@@ -102,7 +107,7 @@ export function compareDeliveries(scan, orders) {
         let reason = '';
         if (!shipment.complete) reason = 'Check the incomplete delivery notice.';
         else if (!exact.length) reason = reviewReason(title,candidate,line.quantity);
-        else if (exact.length > 1) reason = 'The title appears on several shop orders.';
+        else if (exact.length > 1) reason = identified.length?'The item code appears on several shop orders.':'The title appears on several shop orders.';
         else if (Number(order.received) > 0 || Number(order.damaged) > 0) reason = 'This order already has received or damaged copies.';
         else if (line.quantity !== Number(order.quantity)) reason = 'The delivered and ordered quantities differ.';
         day.items.push({reference:order.reference,title:order.book,deliveredTitle:line.title,supplierOrder:shipment.reference,

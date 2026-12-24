@@ -1,3 +1,5 @@
+import {barcode,localBarcode,mergeCodes,sku} from './lehmanns-item-codes.mjs';
+
 export const LEHMANNS_DELIVERY_SENDER = 'store+83901939997@t.shopifyemail.com';
 
 function isPortalSender(from) {
@@ -7,13 +9,31 @@ function isPortalSender(from) {
 }
 
 function itemLine(value) {
-  const compact = value.replace(/\s+/gu, ' ').trim();
+  const codes={}, titles=[];
+  for (const row of value.trim().split(/\r?\n/)) {
+    const labelled=/^\s*(SKU|item (?:code|number|no\.?)|product code|ISBN(?:[- ]1[03])?|EAN(?:-13)?|UPC|GTIN|barcode)\s*[:#]\s*(.+?)\s*$/i.exec(row);
+    if (!labelled) { titles.push(row); continue; }
+    if (!addCode(codes,labelled[1],labelled[2])) return null;
+  }
+  const compact = titles.join(' ').replace(/\s+/gu, ' ').trim();
   const match = compact.match(/^(.+?)\s+[×x]\s*(\d+)(?:\s+of\s+(\d+))?$/u);
   if (!match) return null;
   const quantity = Number(match[2]);
   if (match[1].length > 600 || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10000) return null;
   if (match[3] && (!Number.isSafeInteger(Number(match[3])) || Number(match[3]) < quantity)) return null;
-  return {title: match[1], quantity};
+  let title=match[1];
+  const labelled=/\s+\((SKU|item code|product code|ISBN(?:[- ]1[03])?|EAN|UPC|GTIN|barcode)\s*[:#]\s*([^()]+)\)$/i.exec(title);
+  if (labelled) {
+    if (!addCode(codes,labelled[1],labelled[2])) return null;
+    title=title.slice(0,labelled.index).trim();
+  }
+  return {title, quantity,...(Object.keys(codes).length?{codes}:{})};
+}
+
+function addCode(codes,label,value) {
+  const type=/^(sku|item|product)/i.test(label)?'sku':'barcode';
+  const id=type==='sku'?sku(value):barcode(value)||(/^barcode$/i.test(label)?localBarcode(value):'');
+  return !!id && mergeCodes(codes,{[type]:id});
 }
 
 function parseText(text, isOrder) {
@@ -28,7 +48,7 @@ function parseText(text, isOrder) {
   return {items, header: ownText.slice(0, heading.index)};
 }
 
-function htmlText(value) {
+export function htmlText(value) {
   const entities = {amp:'&', apos:"'", quot:'"', lt:'<', gt:'>', nbsp:' ', times:'×', ndash:'–', mdash:'—', trade:'™'};
   return value.replace(/<[^>]+>/g, ' ').replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (original, entity) => {
     if (!entity.startsWith('#')) return entities[entity.toLowerCase()] ?? original;
@@ -46,7 +66,22 @@ function parseHtml(html, isOrder) {
   const items = [];
   for (const span of section.matchAll(/<span\b([^>]*)>([\s\S]*?)<\/span>/gi)) {
     const classes = /\bclass=["']([^"']*)["']/i.exec(span[1])?.[1].split(/\s+/);
-    if (classes?.includes('order-list__item-title')) items.push(itemLine(htmlText(span[2])));
+    if (!classes?.includes('order-list__item-title')) continue;
+    let item=itemLine(htmlText(span[2]));
+    if (item) {
+      const codes={...item.codes};
+      // Only the item's own description cell. A tracking link, catalog
+      // image filename, neighbouring row or parcel number is not an SKU.
+      const rest=section.slice(span.index+span[0].length).split(/<\/?(?:td|tr)\b|<span\b[^>]*order-list__item-title/i,1)[0];
+      const metadata=[...rest.matchAll(/<(?:span|p|div)\b[^>]*>([^<>]+)<\/(?:span|p|div)>/gi)].map(m=>htmlText(m[1]));
+      for(const attr of span[1].matchAll(/\sdata-(sku|isbn|barcode|ean|upc|gtin)=["']([^"']+)["']/gi)) metadata.push(attr[1]+': '+attr[2]);
+      for(const text of metadata) {
+        const tag=/^(SKU|item (?:code|number)|product code|ISBN(?:[- ]1[03])?|EAN|UPC|GTIN|barcode)\s*[:#]\s*(.+)$/i.exec(text);
+        if(tag && !addCode(codes,tag[1],tag[2])) {item=null;break;}
+      }
+      if(item && Object.keys(codes).length) item.codes=codes;
+    }
+    items.push(item);
   }
   return {items, header: htmlText(ownHtml.slice(0,heading.index))};
 }
@@ -67,6 +102,7 @@ export function parseLehmannsEvent({subject, from, text = '', html = ''}) {
   const reference = pattern.exec(title)[1].toUpperCase();
   const orderHeading = new RegExp('\\bOrder\\s+#' + reference + '\\b', 'i');
   const result = {reference, stage, tracking: '', lines: [], complete: false};
+  let lines=null;
   for (const [parse, body] of [[parseText,text],[parseHtml,html]]) {
     if (!body) continue;
     const parsed = parse(body, stage === 'ordered');
@@ -75,9 +111,18 @@ export function parseLehmannsEvent({subject, from, text = '', html = ''}) {
     const po = /^\s*PO number\s*#?\s*(TF-\d+)\s*$/im.exec(parsed.header);
     if (po) result.shopReference = po[1].toUpperCase();
     result.tracking = /\btracking number:\s*([\da-z][\da-z-]{5,39})\b/i.exec(parsed.header)?.[1] ?? result.tracking;
-    if (parsed.items.length && parsed.items.every(Boolean)) return {...result, lines: parsed.items, complete:true};
+    if (!parsed.items.length || !parsed.items.every(Boolean)) continue;
+    if (!lines) {lines=parsed.items;continue;}
+    if (lines.length!==parsed.items.length || lines.some((l,i)=>l.title!==parsed.items[i].title || l.quantity!==parsed.items[i].quantity)) {
+      if (lines.some(l=>l.codes) || parsed.items.some(l=>l.codes)) return result;
+      continue;
+    }
+    for (const [i,item] of parsed.items.entries()) {
+      if (!item.codes) continue;
+      if (!mergeCodes(lines[i].codes??={},item.codes)) return result;
+    }
   }
-  return result;
+  return lines?{...result,lines,complete:true}:result;
 }
 
 // Existing delivery suggestions accept only the final delivery notice.

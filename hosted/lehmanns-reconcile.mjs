@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {normalizeLehmannsTitle as normalized} from './delivery-suggestions.mjs';
 import {transposedTitle,setSpecification,sameSeriesBook,setGroup} from './lehmanns-title-matches.mjs';
+import {codeComparison,mergeCodes} from './lehmanns-item-codes.mjs';
 
 const statuses = {ordered:'ordered',dispatched:'dispatched',delivered:'received'};
 const rank = {new:0,ordered:1,dispatched:2,received:3};
@@ -22,8 +23,10 @@ function groupLines(events) {
         incomplete.add(event.reference);
         continue;
       }
-      if (!groups.has(key)) groups.set(key,{key,title,reference:event.reference,quantity:line.quantity,events:[],reason:''});
+      if (!groups.has(key)) groups.set(key,{key,title,reference:event.reference,quantity:line.quantity,codes:{},events:[],reason:''});
       const group=groups.get(key);
+      if (!mergeCodes(group.codes,line.codes)) group.reason='The supplier item codes disagree between notices.';
+      if (line.codeHistory) group.codeHistory=line.codeHistory;
       if (seen.has(key) || line.quantity!==group.quantity) group.reason='Conflicting quantities or repeated item.';
       seen.add(key);
       group.events.push(event);
@@ -63,8 +66,11 @@ function matchingPlans(groups,orders,tx) {
     plans.push({group,parts,claims,candidates:candidates.filter(o=>claims.every(c=>c.orderId===o.id))});
   }
   for (const group of groups) {
-    plan(group,[group],orders.filter(o=>sameOrder(o,group) &&
-      (titles.get(o.id)===group.title || transposedTitle(titles.get(o.id),group.title))));
+    const eligible=orders.filter(o=>sameOrder(o,group));
+    const identified=eligible.filter(o=>codeComparison(group.codes,o)==='match');
+    const candidates=identified.length?identified:eligible.filter(o=>codeComparison(group.codes,o)!=='conflict' &&
+      (titles.get(o.id)===group.title || transposedTitle(titles.get(o.id),group.title)));
+    plan(group,[group],candidates);
   }
   for (const [title,spec] of sets) {
     const byReference=new Map();
@@ -86,12 +92,13 @@ function matchingPlans(groups,orders,tx) {
   return plans;
 }
 
-function isProtected(order,event) {
+function isProtected(order,event,verifiedCode) {
   const t=event.receivedAt;
   return !['new','ordered','dispatched'].includes(order.status) || (order.received??0)!==0 ||
     (order.damaged??0)!==0 || Object.keys(order.deliveryReceipts||{}).length>0 ||
     [order.createdAt,order.orderedAt,order.dispatchedAt,order.manualStatus?.at].some(date=>Date.parse(date)>t) ||
-    (order.history||[]).some(h=>h.text==='Order details updated' && Date.parse(h.at)>t);
+    (order.history||[]).some(h=>Date.parse(h.at)>t &&
+      (h.text==='Order details updated' || (h.text==='Order item code updated' && !verifiedCode)));
 }
 
 // Call only for a complete scan. The revision-checked transaction repeats the
@@ -123,13 +130,18 @@ export async function reconcileLehmanns(store,events) {
       }
       // A linked invoice owns its reserved copies; finish its checklist.
       if (allocations.some(a=>a.rows?.some(r=>r.orderId===order.id || r.orderReference===order.reference))) continue;
+      const verifiedCode=parts.length===1 && codeComparison(group.codes,order)==='match';
       for (const event of group.events) {
         const status=statuses[event.stage];
-        if (isProtected(order,event) || rank[order.status]>=rank[status] ||
+        if (isProtected(order,event,verifiedCode) || rank[order.status]>=rank[status] ||
             claims.some(claim=>rank[claim.status]>=rank[status])) continue;
         const at=new Date(event.receivedAt).toISOString();
         const evidence={reference:group.reference,stage:event.stage,at,messageId:event.messageId,
           tracking:event.tracking||'',title:group.title,quantity:group.quantity};
+        if (verifiedCode) {
+          evidence.codes={...group.codes};
+          if (group.codeHistory) evidence.codeHistory=group.codeHistory;
+        }
         if (parts.length>1) evidence.lines=parts.map(p=>({title:p.title,quantity:p.quantity}));
         order.status=status;
         if (status==='ordered') order.orderedAt??=at;

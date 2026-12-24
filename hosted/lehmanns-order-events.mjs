@@ -17,6 +17,7 @@ function verifiedPortal(header) {
 // pushing older messages out of each run's body budget. Only metadata and the
 // parsed supplier lines are persisted by the caller.
 export async function scanLehmannsStatusEvents(gmail, previousScan=null) {
+  if (previousScan?.itemCodeVersion!==1) previousScan=null;
   const now = Date.now(), before = Math.floor(now / 1000) + 1;
   const signal = AbortSignal.timeout(12_000);
   const source = await gmail.openStatusMailbox(mailbox, signal);
@@ -63,6 +64,6 @@ export async function scanLehmannsStatusEvents(gmail, previousScan=null) {
     for (const id of events.keys()) if (!ids.has(id)) events.delete(id);
     for (const id of ignored) if (!ids.has(id)) ignored.delete(id);
   }
-  return {events:[...events.values()],ignoredIds:[...ignored],checkedAt:new Date(now).toISOString(),truncated,
+  return {itemCodeVersion:1,events:[...events.values()],ignoredIds:[...ignored],checkedAt:new Date(now).toISOString(),truncated,
     ...(truncated ? {sweep:{...sweep,listedIds:[...ids]}} : {})};
 }

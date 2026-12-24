@@ -32,15 +32,22 @@ export function createErplyClient({env=process.env,fetcher=globalThis.fetch}={})
   sessionKey=records[0].sessionKey;expires=Date.now()+300000;
   return {connected:true};
  }
- async function lookup(request,term,page=1){
+ async function lookup(request,term,page=1,exactProductCode=false){
   if(typeof term!=='string'||term.trim().length<2||term.length>100)throw new ErplyError('Enter between 2 and 100 characters to search.');
   if(!Number.isInteger(page)||page<1)throw new ErplyError('Invalid page.');
   await authenticate();
   // This private connector only offers the two read operations below.
-  return call(request,{sessionKey,searchName:term.trim(),recordsOnPage:'20',pageNo:String(page)});
+  const value=term.trim(), options={sessionKey,recordsOnPage:'20',pageNo:String(page)};
+  if(!exactProductCode)return call(request,{...options,searchName:value});
+  const [articles,barcodes]=await Promise.all(['code','code2'].map(field=>call(request,{...options,[field]:value})));
+  const products=new Map();
+  for(const row of [...articles,...barcodes]){
+   if(row.productID && [row.code,row.code2].some(code=>String(code??'')===value))products.set(String(row.productID),row);
+  }
+  return [...products.values()];
  }
  return Object.freeze({authenticate,
   searchCustomers:async(term,page)=> (await lookup('getCustomers',term,page)).map(r=>({id:r.customerID,name:r.fullName||r.companyName||[r.firstName,r.lastName].filter(Boolean).join(' '),phone:r.mobile||r.phone||'',email:r.email||''})),
-  searchProducts:async(term,page)=> (await lookup('getProducts',term,page)).map(r=>({id:r.productID,name:r.name,code:r.code||'',barcode:r.code2||'',supplier:r.supplierName||'',description:r.description||'',...(r.price!=null?{price:r.price}:{}),...(r.priceWithVat!=null?{priceWithVat:r.priceWithVat}:{})}))
+  searchProducts:async(term,page,exactCode=false)=> (await lookup('getProducts',term,page,exactCode)).map(r=>({id:r.productID,name:r.name,code:r.code||'',barcode:r.code2||'',supplier:r.supplierName||'',description:r.description||'',...(r.price!=null?{price:r.price}:{}),...(r.priceWithVat!=null?{priceWithVat:r.priceWithVat}:{})}))
  });
 }

@@ -5,7 +5,8 @@ const money={Paid:'Paid',Unpaid:'Unpaid',Deposit:'Deposit paid'};
 const labels={new:'To order',ordered:'Ordered',dispatched:'On the way',partial:'Part received',received:'Here in the shop',notified:'Notified · sample',collected:'Complete'};
 let gmailStatus=null,gmailResults=[];
 let hostedStorage=false,sharedRevision=-1,hostedInvoicesRevision=null;
-let orders=[],view=['home','orders','bags','stamps','plates','deliveries','staff','chat','accounts','tasks','inbox','reports'].includes(location.hash.slice(1))?location.hash.slice(1):'home',tab='all',query='',supplier='',payment='',selected=new Set(),currentId=null,pollBusy=false;
+let orders=[],view=['home','orders','bags','stamps','plates','deliveries','staff','chat','accounts','tasks','inbox','reports'].includes(location.hash.slice(1))?location.hash.slice(1):'home',tab='open',query='',supplier='',payment='',selected=new Set(),currentId=null,pollBusy=false;
+let loadNumber=0;
 const days=date=>date?Math.max(0,Math.floor((Date.now()-new Date(date))/86400000)):0;
 const date=s=>s?new Date(s).toLocaleDateString('en-GB',{day:'numeric',month:'short'}):'—';
 const timestamp=s=>new Date(s).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',timeZone:'Europe/Brussels'});
@@ -23,28 +24,51 @@ if(o.supplier==='Lehmanns'&&o.status==='ordered'&&o.orderedAt&&days(o.orderedAt)
 if(o.status==='partial')return {level:'orange',text:o.damaged?'Damage / shortage':'Partial delivery',task:'Resolve delivery discrepancy'};
 return null;
 }
-function badge(o){const a=alertFor(o);return `<span class="badge ${a?.level||(['received','notified'].includes(o.status)?'green':o.status==='partial'?'orange':'blue')}">${esc(o.manualStatus?.status===o.status?DeliveryChain.stage(o).text:a?.text||DeliveryChain.stage(o).text)}</span>`;}
+function badge(o){const a=alertFor(o);return `<span class="badge ${a?.level||(['received','notified'].includes(o.status)?'green':o.status==='partial'?'orange':'blue')}">${esc(o.kind==='Stock'&&o.status==='collected'?'Shelved':DeliveryChain.stage(o).text)}</span>`;}
 function needsCollectionPayment(o) {
   return o.kind==='Customer' && o.productType!=='plate' && o.payment!=='Paid';
 }
 async function openOrderDelivery(o){await refreshInvoices();const found=invoices.filter(i=>i.supplier.toLowerCase()===o.supplier.toLowerCase()&&i.lines.some(l=>DeliveryChain.matches(l,o)));$('#detail-dialog').close();await go('deliveries');if(found.length===1)openInvoice(found[0].id);else toast(found.length?'Choose the invoice that contains this order.':'Upload the supplier invoice, then check it here.');}
 
-async function api(url,body){const r=await fetch(url,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:undefined);const contentType=r.headers.get('content-type')||'';if(!contentType.includes('application/json')){await r.text();throw Error([502,504].includes(r.status)?'The website could not finish this request. Try searching one mailbox at a time.':'The website returned a web page instead of data (HTTP '+r.status+'). Check whether your internet filter blocked the request.');}let data;try{data=await r.json();}catch{throw Error('The website returned an incomplete response. Please try again.');}if(!r.ok)throw Error(data.error||'Request failed');if(body&&hostedStorage)hostedInvoicesRevision=null;return data;}
+async function api(url,body){const r=await fetch(url,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:undefined);const contentType=r.headers.get('content-type')||'';if(!contentType.includes('application/json')){await r.text();throw Error([502,504].includes(r.status)?'The website could not finish this request. Try searching one mailbox at a time.':'The website returned a web page instead of data (HTTP '+r.status+'). Check whether your internet filter blocked the request.');}let data;try{data=await r.json();}catch{throw Error('The website returned an incomplete response. Please try again.');}if(!r.ok)throw Object.assign(Error(data.error||'Request failed'),{status:r.status});if(body&&hostedStorage)hostedInvoicesRevision=null;return data;}
 function toast(text){$('#toast').textContent=text;$('#toast').hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('#toast').hidden=true,4500);}
-async function load(){if(hostedStorage){const state=await api('/api/state?since='+sharedRevision);const merge=(old,updates)=>[...new Map([...old,...updates].map(row=>[row.id,row])).values()];orders=sharedRevision<0?state.orders:merge(orders,state.orders);supplierCatalog=sharedRevision<0?state.suppliers:merge(supplierCatalog,state.suppliers);if(state.workersChanged||sharedRevision<0)orderWorkers=state.workers;sharedRevision=state.revision;}else{supplierCatalog=await api('/api/suppliers');orderWorkers=await api('/api/order-workers');orders=allowedArea('orders')?await api('/api/orders'):[];}selected=new Set([...selected].filter(id=>orders.some(o=>o.id===id)));$('#save-status').textContent='Saved to this workspace';}
+async function load(){
+  const number=++loadNumber;
+  if(hostedStorage){
+    const since=sharedRevision;
+    const state=await api('/api/state?since='+since);
+    if(number!==loadNumber)return;
+    const merge=(old,updates)=>[...new Map([...old,...updates].map(row=>[row.id,row])).values()];
+    const removed=new Set(state.deletedOrderIds||[]);
+    orders=(since<0?state.orders:merge(orders,state.orders)).filter(o=>!removed.has(o.id));
+    supplierCatalog=since<0?state.suppliers:merge(supplierCatalog,state.suppliers);
+    if(state.workersChanged||since<0)orderWorkers=state.workers;
+    sharedRevision=state.revision;
+  }else{
+    const [suppliers,workers,rows]=await Promise.all([api('/api/suppliers'),api('/api/order-workers'),allowedArea('orders')?api('/api/orders'):[]]);
+    if(number!==loadNumber)return;
+    supplierCatalog=suppliers;orderWorkers=workers;orders=rows;
+  }
+  selected=new Set([...selected].filter(id=>orders.some(o=>o.id===id && inOrderTab(o))));
+  $('#save-status').textContent='Saved to this workspace';
+}
 function statHTML(){const source=listOrders(),open=source.filter(active),needs=open.filter(alertFor),ready=open.filter(o=>['received','notified'].includes(o.status));const month=new Date().toISOString().slice(0,7),completed=source.filter(o=>o.status==='collected'&&o.history.some(h=>h.at.startsWith(month)&&/collected|shelved/.test(h.text)));
 return [[open.length,'Open orders','Across all suppliers','▦',''],[needs.length,'Need attention','Follow up before they fall behind','◷','attention'],[ready.length,'Ready for collection','Received & waiting in the shop','▣','ready'],[completed.length,'Completed this month','A little progress, every day','✓','']].map(([n,t,sub,i,c])=>`<div class="stat ${c}"><div class="stat-top">${t}<span class="stat-icon">${i}</span></div><div class="stat-value">${n}</div><small>${sub}</small></div>`).join('');}
-function filtered(){return listOrders().filter(o=>{
-if(query&&!ShopCatalog.orderMatches(o,query))return false;
-if(supplier&&o.supplier!==supplier||payment&&o.payment!==payment)return false;
-if(tab==='all')return true;if(tab==='attention')return needsOrderAction(o);if(tab==='ready')return ['received','notified'].includes(o.status);if(tab==='overweek')return active(o)&&days(o.createdAt)>7;return o.status===tab;
-});}
+function inOrderTab(o,id=tab){
+  if(id==='open')return active(o);
+  if(id==='attention')return needsOrderAction(o);
+  if(id==='ready')return ['received','notified'].includes(o.status);
+  if(id==='overweek')return active(o)&&days(o.createdAt)>7;
+  return o.status===id;
+}
+function filtered(){return listOrders().filter(o=>inOrderTab(o) && (!query||ShopCatalog.orderMatches(o,query)) &&
+  (!supplier||o.supplier===supplier) && (!payment||o.payment===payment));}
 function needsOrderAction(o){return o.status!=='collected'&&(!!alertFor(o)||o.status==='new'||o.status==='received'||o.status==='partial'||(o.productType==='bag'&&o.custom?.customerPrice==null));}
-function nextOrderAction(o){if(o.status==='collected')return 'Finished';if(['received','notified'].includes(o.status))return needsCollectionPayment(o)?'Record payment':o.kind==='Stock'?'Mark shelved':'Mark collected';if(alertFor(o))return 'Follow up with supplier';if(!o.manualStatus&&Object.keys(o.deliveryReceipts||{}).length&&o.received<o.quantity)return 'Chase remaining items';if(o.productType==='bag'&&o.custom?.customerPrice==null)return 'Set customer price';return ({new:'Send order to supplier',ordered:o.supplierReadyAt?'Arrange delivery':o.confirmedAt?'Wait for supplier readiness':'Wait for supplier confirmation',dispatched:'Await delivery',partial:'Check missing items'})[o.status]||'Open order';}
-function table(rows,delivery=false){return `<div class="table-wrap"><table class="order-list"><thead><tr><th><input type="checkbox" id="select-all" aria-label="Select visible orders" ${rows.length&&rows.every(o=>selected.has(o.id))?'checked':''}></th><th>Book / item</th><th>Customer / phone</th><th class="supplier-column">Supplier</th><th>Status</th><th>Next action</th><th>${view==='bags'?'Customer price / payment':'Payment'}</th><th></th></tr></thead><tbody>${rows.map(o=>`<tr><td><input type="checkbox" data-select="${o.id}" aria-label="Select ${esc(o.reference)}" ${selected.has(o.id)?'checked':''}></td><td><button class="order-link" data-open="${o.id}"><strong dir="auto">${esc(o.book)}</strong><span class="subtext">${esc(o.reference)}${o.neededBy?' · Needed '+esc(date(o.neededBy)):''}${o.neededByJewish?' · '+esc(o.neededByJewish):''}</span></button></td><td>${o.phone?`<strong class="customer-phone" dir="ltr">${esc(o.phone)}</strong>`:''}<span class="customer-name" dir="auto">${esc(o.customer)}</span></td><td class="supplier-column">${esc(o.supplier||'Not ordered')}</td><td>${badge(o)}${lehmannsEvent(o)}</td><td><button class="next-order-action" data-open="${o.id}">${esc(nextOrderAction(o))}</button><small class="subtext">${esc(o.owner)}</small></td><td>${o.productType==='bag'?`<strong class="bag-price">${esc(bagPriceText(o))}</strong>`:''}<span class="payment ${esc(o.payment)}">${esc(o.payment==='Deposit'&&!o.depositAmount?'Deposit paid':paymentText(o))}</span></td><td><button class="row-arrow" data-open="${o.id}" aria-label="Open ${esc(o.reference)}">›</button></td></tr>`).join('')||'<tr><td colspan="8" class="empty">No orders in this list.</td></tr>'}</tbody></table></div>`;}
+function nextOrderAction(o){if(o.status==='collected')return 'Finished';if(['received','notified'].includes(o.status))return needsCollectionPayment(o)?'Record payment':o.kind==='Stock'?'Mark shelved':'Mark collected';if(o.status==='ordered'&&(o.productType||'book')==='book')return 'Record dispatch';if(alertFor(o))return 'Follow up with supplier';if(!o.manualStatus&&Object.keys(o.deliveryReceipts||{}).length&&o.received<o.quantity)return 'Chase remaining items';if(o.productType==='bag'&&o.custom?.customerPrice==null)return 'Set customer price';return ({new:'Send order to supplier',ordered:o.supplierReadyAt?'Arrange delivery':o.confirmedAt?'Wait for supplier readiness':'Wait for supplier confirmation',dispatched:'Await delivery',partial:'Check missing items'})[o.status]||'Open order';}
+function table(rows,delivery=false){return `<div class="table-wrap"><table class="order-list"><thead><tr><th><input type="checkbox" id="select-all" aria-label="Select visible orders" ${rows.length&&rows.every(o=>selected.has(o.id))?'checked':''}></th><th>Book / item</th><th>Customer / phone</th><th class="supplier-column">Supplier</th><th>Status</th><th>Next action</th><th>${view==='bags'?'Customer price / payment':'Payment'}</th><th></th></tr></thead><tbody>${rows.map(o=>`<tr><td><input type="checkbox" data-select="${o.id}" aria-label="Select ${esc(o.reference)}" ${selected.has(o.id)?'checked':''}></td><td><button class="order-link" data-open="${o.id}"><strong dir="auto">${esc(o.book)}</strong><span class="subtext">${esc(o.reference)}${o.neededBy?' · Needed '+esc(date(o.neededBy)):''}${o.neededByJewish?' · '+esc(o.neededByJewish):''}</span></button></td><td>${o.phone?`<strong class="customer-phone" dir="ltr">${esc(o.phone)}</strong>`:''}<span class="customer-name" dir="auto">${esc(o.customer)}</span></td><td class="supplier-column">${esc(o.supplier||'Not ordered')}</td><td>${badge(o)} <button type="button" class="list-change-status" data-change-status="${esc(o.id)}" aria-label="Change status of ${esc(o.reference)}">Change status</button>${lehmannsEvent(o)}</td><td><button class="next-order-action" data-open="${o.id}">${esc(nextOrderAction(o))}</button><small class="subtext">${esc(o.owner)}</small></td><td>${o.productType==='bag'?`<strong class="bag-price">${esc(bagPriceText(o))}</strong>`:''}<span class="payment ${esc(o.payment)}">${esc(o.payment==='Deposit'&&!o.depositAmount?'Deposit paid':paymentText(o))}</span></td><td><button class="row-arrow" data-open="${o.id}" aria-label="Open ${esc(o.reference)}">›</button></td></tr>`).join('')||'<tr><td colspan="8" class="empty">No orders in this list.</td></tr>'}</tbody></table></div>`;}
 function followCard(){const list=listOrders().filter(o=>active(o)&&alertFor(o)).sort((a,b)=>days(b.orderedAt)-days(a.orderedAt));return `<div class="card"><div class="card-heading"><h3>Needs a little attention</h3><button data-go="tasks">All follow-ups ↗</button></div>${list.slice(0,3).map(o=>`<div class="follow-item"><span class="follow-icon ${alertFor(o).level}">!</span><div><strong>${esc(o.supplier)} · ${esc(alertFor(o).task)}</strong><small>${esc(o.reference)} · ${esc(o.customer)} · ${esc(o.owner)}</small></div><button data-open="${o.id}">Review →</button></div>`).join('')||'<p>Everything is up to date.</p>'}</div>`;}
 function supplierCard(){const names=listSuppliers();return `<div class="card"><div class="card-heading"><h3>Your supplier desk</h3><button type="button" data-add-supplier-list>Add supplier</button><button data-go="deliveries">Delivery desk ↗</button></div>${names.map(n=>{const nopen=listOrders().filter(o=>active(o)&&o.supplier===n).length;return `<div class="supplier-row"><span class="supplier-mark">${n[0]}</span><div>${n}<small>${productViews[view]==='book'?(n==='Sifrei'?'Israel · fallback supplier':'Book supplier'):esc(CustomOrders.types[productViews[view]])}</small></div><b>${nopen} open orders</b></div><progress class="bar" max="100" value="${Math.max(8,nopen/Math.max(1,listOrders().filter(active).length)*100)}"></progress>`;}).join('')}</div>`;}
-function renderOrders(){const tabs=[['all','All orders'],['attention','Needs action'],['new','To order'],['ready','Ready for collection'],['collected','Completed']];const rows=filtered();$('#content').innerHTML=`<section class="panel"><div class="tabs">${tabs.map(([id,name])=>`<button data-tab="${id}" class="${tab===id?'active':''}">${name}<b>${listOrders().filter(o=>id==='all'||(id==='ready'?['received','notified'].includes(o.status):id==='attention'?needsOrderAction(o):o.status===id)).length}</b></button>`).join('')}</div><div class="toolbar"><label class="search"><span>⌕</span><input id="search" placeholder="Search by phone number, customer or book…" aria-label="Search orders" value="${esc(query)}"></label><select id="supplier-filter" aria-label="Filter supplier"><option value="">All suppliers</option>${listSuppliers().map(n=>`<option ${supplier===n?'selected':''}>${esc(n)}</option>`).join('')}</select><select id="payment-filter" aria-label="Filter payment"><option value="">All payments</option>${['Paid','Deposit','Unpaid'].map(n=>`<option ${payment===n?'selected':''}>${n}</option>`).join('')}</select><details class="order-tools"><summary>More options</summary><div><button class="secondary" id="supplier-excel">Supplier Excel order list</button><button class="secondary" id="export">Backup export</button></div></details></div>${selected.size?`<div class="bulk-bar"><span>${selected.size} selected</span><button class="secondary" id="print-selected">Print labels</button><button class="primary" id="notify-selected">Try batch notification</button></div>`:''}${table(rows)}<div class="table-foot"><span>Showing ${rows.length} of ${listOrders().length} orders</span><span>Click an order to see its full story →</span></div></section>`;bindTable(rows);$('#supplier-excel').onclick=openSupplierExport;attachSupplierAdders($('#content'));document.querySelectorAll('[data-add-supplier-list]').forEach(b=>b.onclick=()=>addSupplierDialog(()=>renderOrders()));bindSuggestions($('#search'),'order',o=>{query=o.reference;renderOrders();showDetail(o.id);});if(view==='orders')bookTextDirection($('#content'));}
+function renderOrders(){const tabs=[['open','Open orders'],['attention','Needs action'],['new','To order'],['ready','Ready for collection'],['collected','Completed']];const rows=filtered();$('#content').innerHTML=`<section class="panel"><div class="tabs">${tabs.map(([id,name])=>`<button data-tab="${id}" class="${tab===id?'active':''}">${name}<b>${listOrders().filter(o=>inOrderTab(o,id)).length}</b></button>`).join('')}</div><div class="toolbar"><label class="search"><span>⌕</span><input id="search" placeholder="Search by phone number, customer or book…" aria-label="Search orders" value="${esc(query)}"></label><select id="supplier-filter" aria-label="Filter supplier"><option value="">All suppliers</option>${listSuppliers().map(n=>`<option ${supplier===n?'selected':''}>${esc(n)}</option>`).join('')}</select><select id="payment-filter" aria-label="Filter payment"><option value="">All payments</option>${['Paid','Deposit','Unpaid'].map(n=>`<option ${payment===n?'selected':''}>${n}</option>`).join('')}</select><details class="order-tools"><summary>More options</summary><div><button class="secondary" id="supplier-excel">Supplier Excel order list</button><button class="secondary" id="export">Backup export</button></div></details></div>${selected.size?`<div class="bulk-bar"><span>${selected.size} selected</span><button class="secondary" id="print-selected">Print labels</button><button class="primary" id="notify-selected">Try batch notification</button></div>`:''}${table(rows)}<div class="table-foot"><span>Showing ${rows.length} of ${listOrders().filter(o=>inOrderTab(o)).length} orders</span><span>Open an order for details</span></div></section>`;bindTable(rows);$('#supplier-excel').onclick=openSupplierExport;attachSupplierAdders($('#content'));document.querySelectorAll('[data-add-supplier-list]').forEach(b=>b.onclick=()=>addSupplierDialog(()=>renderOrders()));bindSuggestions($('#search'),'order',o=>{query=o.reference;renderOrders();showDetail(o.id);});if(view==='orders')bookTextDirection($('#content'));}
 function renderDeliveries(){renderInvoiceDesk();}
 
 let deliverySuggestions = null;
@@ -119,11 +143,14 @@ function paintDeliverySuggestions() {
       ' item lines · ' + esc(report.unitCount) + ' units · Checked ' + esc(timestamp(deliverySuggestions.checkedAt)) + '</p>';
     if (deliverySuggestions.truncated) body += '<p>Only part of the mailbox search could be checked.</p>';
     if (report.unreadableCount) body += '<p>Emails with missing or unreadable item details: ' + esc(report.unreadableCount) + '.</p>';
-    body += suggestionsTable(applied, 'Deliveries recorded automatically') +
-      suggestionsTable(exact, 'Exact delivery matches awaiting a status update');
+    body += suggestionsTable(exact, 'Exact delivery matches awaiting a status update');
     if (possible.length || unmatched.length) {
-      body += '<details data-delivery-day="' + esc(report.date || '') + '"><summary>Review delivery matches</summary>' +
+      body += '<details data-section="review-' + esc(report.date || '') + '"><summary>Review delivery matches</summary>' +
         suggestionsTable(possible, 'Possible shop orders') + unmatchedDeliveriesTable(unmatched) + '</details>';
+    }
+    if (applied.length) {
+      body += '<details data-section="recorded-' + esc(report.date || '') + '"><summary>Recorded items (' +
+        esc(applied.length) + ')</summary>' + suggestionsTable(applied, 'Deliveries recorded automatically') + '</details>';
     }
     if (!report.lineCount && !applied.length && !exact.length && !possible.length) {
       body += report.mailCount ? '<p>No customer order matches to show for these delivery emails.</p>' :
@@ -142,11 +169,12 @@ function paintDeliverySuggestions() {
   }
   const results = panel.querySelector('.suggestion-results');
   if (results.deliveryMarkup !== body) {
-    const previousDay = results.querySelector('details[open]')?.dataset.deliveryDay;
+    const openSections = new Set([...results.querySelectorAll('details[open]')].map(detail => detail.dataset.section));
     results.innerHTML = body;
     results.deliveryMarkup = body;
-    const disclosure = results.querySelector('details');
-    if (disclosure && disclosure.dataset.deliveryDay === previousDay) disclosure.open = true;
+    for (const detail of results.querySelectorAll('details')) {
+      detail.open = openSections.has(detail.dataset.section);
+    }
   }
 }
 
@@ -174,10 +202,10 @@ function renderTasks(){const rows=orders.filter(o=>active(o)&&alertFor(o));$('#c
 function renderReports(){const month=new Date().toISOString().slice(0,7);const completed=orders.filter(o=>o.receivedAt&&o.receivedAt.startsWith(month));const avg=rows=>rows.length?(rows.reduce((sum,o)=>sum+(new Date(o.receivedAt)-new Date(o.createdAt))/86400000,0)/rows.length).toFixed(1)+' days':'—';const old=orders.filter(o=>active(o)&&days(o.createdAt)>7);$('#content').innerHTML=`<div class="bottom-grid"><div class="card"><div class="eyebrow">REQUEST → FIRST ARRIVAL · THIS MONTH</div><h1>${avg(completed)}</h1><p>Across ${completed.length} orders with an arrival recorded this month. Partial arrivals count as first arrival.</p></div><div class="card"><div class="eyebrow">OUTSTANDING MORE THAN A WEEK</div><h1>${old.length}</h1><p>Customer and stock requests still open after 7 calendar days.</p></div></div><section class="panel report-table"><table><thead><tr><th>Supplier</th><th>Arrived this month</th><th>Average request → arrival</th><th>Open orders</th></tr></thead><tbody>${supplierNames().map(s=>`<tr><td>${s}</td><td>${completed.filter(o=>o.supplier===s).length}</td><td>${avg(completed.filter(o=>o.supplier===s))}</td><td>${orders.filter(o=>active(o)&&o.supplier===s).length}</td></tr>`).join('')}</tbody></table></section><section class="panel report-table"><div class="card-heading card"><h3>Open more than a week</h3></div>${table(old)}</section>`;bindTable(old);}
 function areaFor(v){return ['staff','chat','accounts'].includes(v)?'team':v==='deliveries'?'deliveries':'orders';}
 function render(){bookPageDirection();if(view==='accounts'&&authUser?.role!=='manager')view='staff';if(view!=='home'&&!allowedArea(areaFor(view)))view=allowedArea('team')?'staff':'home';if(view==='home'){renderHome();return;}$('#new-order').hidden=view==='accounts';$('.notice').hidden=true;renderAreaNavigation(areaFor(view));const titles={staff:['My tasks','Your work, one clear next step at a time.'],chat:['Messages','Send a message or assign a task in a conversation.'],accounts:['Workers & passwords','Personal access for your team.'],inbox:['Supplier inbox','Supplier messages for customer ordering.'],orders:['Book orders','Book requests, ordering and collection.'],bags:['Tefillin bag orders','Custom bag requests.'],stamps:['Stamp orders','Custom stamp requests.'],plates:['Door plate orders','Custom door plate requests.'],deliveries:['Deliveries','Check complete supplier invoices. Stock and customer labels stay separate.'],tasks:['Supplier follow-ups','Customer-order delays that need attention.'],reports:['Customer-order reports','Processing times and outstanding customer orders.']};$('#new-order').textContent=['staff','chat'].includes(view)?'＋ New task':view==='deliveries'?'＋ Upload invoice':productViews[view]?'＋ New '+({book:'book order',bag:'tefillin bag order',stamp:'stamp order',plate:'door plate order'}[productViews[view]]):'＋ New order';$('#page-title').textContent=titles[view][0];$('#page-description').textContent=titles[view][1];$('#breadcrumb').textContent=titles[view][0];$('#stats').hidden=true;$('#stats').innerHTML='';document.body.classList.toggle('order-workspace',!!productViews[view]);({staff:renderStaffTasks,chat:renderTeamChat,accounts:renderAccounts,inbox:renderInbox,orders:renderOrders,bags:renderOrders,stamps:renderOrders,plates:renderOrders,deliveries:renderDeliveries,tasks:renderTasks,reports:renderReports}[view])();document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>go(b.dataset.go));}
-async function go(v){if(areaFor(v)==='team'&&!authUser){if(!await ensureSignedIn())v='home';}if(v!==view){tab='all';query='';supplier='';payment='';}view=v;if(areaFor(v)==='orders')await load();selected.clear();history.replaceState(null,'','#'+v);render();}
+async function go(v){if(areaFor(v)==='team'&&!authUser){if(!await ensureSignedIn())v='home';}if(v!==view){tab='open';query='';supplier='';payment='';}view=v;if(areaFor(v)==='orders')await load();selected.clear();history.replaceState(null,'','#'+v);render();}
 window.addEventListener('hashchange',()=>{const target=location.hash.slice(1);go(['home','orders','bags','stamps','plates','deliveries','staff','chat','accounts','tasks','inbox','reports'].includes(target)?target:'home');});
 function bindOpen(){document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>showDetail(b.dataset.open));}
-function bindTable(rows){bindOpen();const all=$('#select-all');if(all)all.onchange=()=>{rows.forEach(o=>all.checked?selected.add(o.id):selected.delete(o.id));render();};document.querySelectorAll('[data-select]').forEach(c=>c.onchange=()=>{c.checked?selected.add(c.dataset.select):selected.delete(c.dataset.select);render();});document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;selected.clear();render();});if($('#search'))$('#search').oninput=e=>{const cursor=e.target.selectionStart;query=e.target.value;renderOrders();$('#search').focus();$('#search').setSelectionRange(cursor,cursor);};if($('#supplier-filter'))$('#supplier-filter').onchange=e=>{supplier=e.target.value;selected.clear();render();};if($('#payment-filter'))$('#payment-filter').onchange=e=>{payment=e.target.value;selected.clear();render();};if($('#export'))$('#export').onclick=()=>location.assign('/api/export');if($('#print-selected'))$('#print-selected').onclick=()=>printLabels(orders.filter(o=>selected.has(o.id)));if($('#notify-selected'))$('#notify-selected').onclick=batchNotify;}
+function bindTable(rows){bindOpen();document.querySelectorAll('[data-change-status]').forEach(b=>b.onclick=()=>{showDetail(b.dataset.changeStatus);$('#change-order-status')?.click();});const all=$('#select-all');if(all)all.onchange=()=>{rows.forEach(o=>all.checked?selected.add(o.id):selected.delete(o.id));render();};document.querySelectorAll('[data-select]').forEach(c=>c.onchange=()=>{c.checked?selected.add(c.dataset.select):selected.delete(c.dataset.select);render();});document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;selected.clear();render();});if($('#search'))$('#search').oninput=e=>{const cursor=e.target.selectionStart;query=e.target.value;renderOrders();$('#search').focus();$('#search').setSelectionRange(cursor,cursor);};if($('#supplier-filter'))$('#supplier-filter').onchange=e=>{supplier=e.target.value;selected.clear();render();};if($('#payment-filter'))$('#payment-filter').onchange=e=>{payment=e.target.value;selected.clear();render();};if($('#export'))$('#export').onclick=()=>location.assign('/api/export');if($('#print-selected'))$('#print-selected').onclick=()=>printLabels(orders.filter(o=>selected.has(o.id)));if($('#notify-selected'))$('#notify-selected').onclick=batchNotify;}
 function detailFacts(rows) {
   return rows.filter(([,value])=>value!==undefined && value!==null && value!=='').map(([label,value])=>
     `<div><dt>${esc(label)}</dt><dd dir="auto">${esc(value)}</dd></div>`
@@ -186,7 +214,8 @@ function detailFacts(rows) {
 
 function detailSummary(o) {
   const fields=[['Supplier',o.supplier || 'Not chosen'],['Assigned to',o.owner],['Phone',o.phone],
-    ['Email',o.email],['Preferred contact',o.channel],['ISBN / product code',o.isbn],['Received quantity',o.received],
+    ['Email',o.email],['Preferred contact',o.channel],['ISBN / product code',o.isbn],
+    ['Erply article code',o.erplyCode!==o.isbn?o.erplyCode:''],['Received quantity',o.received],
     ['Ordered on',o.orderedAt && date(o.orderedAt)],['Needed by',o.neededBy && date(o.neededBy)],['Jewish date',o.neededByJewish]];
   return `<dl class="order-facts">${detailFacts(fields)}</dl>${o.notes?`<p class="order-notes" dir="auto">${esc(o.notes)}</p>`:''}`;
 }
@@ -209,7 +238,7 @@ function detailActions(o) {
   else if (o.status!=='collected' && o.productType==='bag' && o.custom?.customerPrice==null) primary='set-bag-price';
   else if (o.status==='new') primary='place-order';
   else if (o.status==='partial' || (o.status==='dispatched' && manualSupplier)) primary='receive';
-  else if (o.status==='ordered' && manualSupplier) primary='dispatch';
+  else if (o.status==='ordered') primary='dispatch';
   const button=([id,label])=>`<button type="button" class="${id===primary?'primary':'secondary'}" id="${id}">${esc(label)}</button>`;
   const next=actions.find(([id])=>id===primary);
   return {primary:next?button(next):'',other:actions.filter(([id])=>id!==primary).map(button).join('')};
@@ -237,7 +266,7 @@ function showDetail(id) {
     ['Pickup location',o.location||'Not assigned'],['Payment',paymentText(o)]];
   const help=ready
     ? (needsCollectionPayment(o)?'Record full payment first. Then mark the order collected.':o.kind==='Stock'?'Mark shelved after putting the items on the shelf.':'Mark collected when the customer takes the order.')
-    : alert?alert.task:'';
+    : alert?alert.task:o.status==='ordered' && !o.dispatchedAt?'No dispatch has been recorded yet.':'';
   const contact=customerContact(o);
   const custom=o.productType && o.productType!=='book';
   const supplierEvidence=lehmannsEvent(o);
@@ -247,12 +276,15 @@ function showDetail(id) {
     <div class="order-detail">
       <header class="order-detail-heading">
         <div><p class="order-ref">${esc(o.reference)} · ${o.kind==='Stock'?'Stock order':'Customer order'}</p><h2 id="order-detail-title" dir="auto">${esc(o.book)}</h2></div>
-        <button type="button" class="close" data-close="detail-dialog" aria-label="Close order">×</button>
+        <div class="order-heading-actions"><button type="button" class="order-delete-link" id="delete-order">Delete order</button>
+          <button type="button" class="close" data-close="detail-dialog" aria-label="Close order" autofocus>×</button></div>
       </header>
       <div class="order-detail-body">
         <section class="order-stage ${ready||closed?'order-stage-ready':''}" aria-label="Order status" data-actions>
-          <div class="order-stage-row"><div><span class="order-caption">Status</span><h3>${esc(stage)}</h3></div>${actions.primary}</div>
+          <div class="order-stage-row"><div><span class="order-caption">Status</span><h3>${esc(stage)}</h3></div>
+            <div class="order-stage-buttons"><button type="button" class="secondary" id="change-order-status" aria-expanded="false" aria-controls="status-options">Change status</button>${actions.primary}</div></div>
           ${help?`<p>${esc(help)}</p>`:''}${stageFromEmail?supplierEvidence:''}
+          <div id="status-options" hidden></div>
         </section>
         <dl class="order-facts order-counter-facts">${detailFacts(fields)}</dl>
         ${closed?'':contact}
@@ -269,7 +301,6 @@ function showDetail(id) {
           ${actions.other}${customActions(o)}
           <button type="button" class="secondary" id="print-one">Print stickers</button>
           <button type="button" class="secondary" id="draft-email">Draft supplier email</button>
-          <button type="button" class="secondary" id="change-order-status">Change status manually</button>
         </div>${closed?contact:''}</div></details>
         <div id="detail-work"></div>
       </div>
@@ -304,15 +335,127 @@ function showDetail(id) {
   bind('#mark-paid',()=>update(o,'edit',{payment:'Paid'}));
   bind('#collect',()=>update(o,'collect'));
   bind('#print-one',()=>printLabels([o]));
-  bindWork('#change-order-status',()=>manualStatusForm(o));
+  bind('#change-order-status',()=>manualStatusForm(o));
+  bind('#delete-order',()=>confirmDeleteOrder(o));
   bindWork('#set-bag-price',()=>setBagPrice(o));
   bindWork('#edit-order',()=>editForm(o));
   bindWork('#draft-email',()=>draftForm(o));
   $('#note-form').onsubmit=async e=>{e.preventDefault();await update(o,'note',{note:new FormData(e.target).get('note')});};
 }
-async function update(o,action,extra={}){try{const updated=await api('/api/orders/'+o.id,{action,version:o.version,...extra});await load();render();showDetail(updated.id);toast('Order saved');return true;}catch(e){toast(e.message);if(e.message.includes('Another employee')){await load();render();showDetail(o.id);}return false;}}
+function forgetOrder(id) {
+  ++loadNumber;
+  orders=orders.filter(row=>row.id!==id);
+  selected.delete(id);
+  if(currentId===id){
+    currentId=null;
+    if($('#detail-dialog').open)$('#detail-dialog').close();
+  }
+  hostedInvoicesRevision=null;
+  render();
+}
+
+function confirmDeleteOrder(o){
+  const confirmDialog=document.createElement('dialog');
+  confirmDialog.className='order-delete-dialog';
+  confirmDialog.dir='ltr';
+  confirmDialog.setAttribute('aria-labelledby','delete-order-title');
+  confirmDialog.setAttribute('aria-describedby','delete-order-item');
+  confirmDialog.innerHTML=`<h2 id="delete-order-title">Delete order ${esc(o.reference)}?</h2>
+    <p id="delete-order-item" dir="auto">${esc(o.book)}</p>
+    <p>This removes the entire order from the shop.</p>
+    <p role="alert" class="error" hidden></p><div class="order-confirm-actions">
+    <button type="button" class="secondary" data-cancel autofocus>Cancel</button>
+    <button type="button" class="order-delete-confirm" data-delete>Delete order</button></div>`;
+  document.body.append(confirmDialog);
+  const cancel=confirmDialog.querySelector('[data-cancel]'), remove=confirmDialog.querySelector('[data-delete]');
+  cancel.onclick=()=>confirmDialog.close();
+  confirmDialog.oncancel=e=>{if(remove.disabled)e.preventDefault();};
+  confirmDialog.onclose=()=>confirmDialog.remove();
+  remove.onclick=async()=>{
+    remove.disabled=cancel.disabled=true;
+    try{
+      const result=await api('/api/orders/'+encodeURIComponent(o.id),{action:'delete',version:o.version});
+      if(!result.deleted||result.id!==o.id)throw Error('Deletion could not be confirmed. Refresh the order before retrying.');
+      confirmDialog.close();
+      forgetOrder(o.id);
+      toast(o.reference+' deleted');
+    }catch(error){
+      if(error.status===404){
+        confirmDialog.close();
+        forgetOrder(o.id);
+        toast('This order has already been removed.');
+      }else if(error.status===409){
+        confirmDialog.close();
+        await refreshStaleOrder(o);
+        toast('This order changed. Review it before deleting.');
+      }else{
+        const message=confirmDialog.querySelector('[role=alert]');
+        message.textContent=error.message;
+        message.hidden=false;
+        remove.disabled=cancel.disabled=false;
+        cancel.focus();
+      }
+    }
+  };
+  confirmDialog.showModal();
+  cancel.focus();
+}
+
+async function refreshStaleOrder(o){
+  try{
+    await load();
+    render();
+    if(orders.some(row=>row.id===o.id))showDetail(o.id);
+    else forgetOrder(o.id);
+  }catch(error){toast(error.message);}
+}
+
+async function update(o,action,extra={}){
+  let updated;
+  try{updated=await api('/api/orders/'+encodeURIComponent(o.id),{action,version:o.version,...extra});}
+  catch(error){
+    if(error.status===404)forgetOrder(o.id);
+    if(error.status===409)await refreshStaleOrder(o);
+    toast(error.message);
+    return false;
+  }
+  ++loadNumber;
+  orders=orders.map(row=>row.id===updated.id?updated:row);
+  if(!inOrderTab(updated))selected.delete(updated.id);
+  render();
+  if(action==='collect' && tab!=='collected'){
+    currentId=null;
+    if($('#detail-dialog').open)$('#detail-dialog').close();
+    toast(updated.reference+' moved to Completed');
+  }else{
+    showDetail(updated.id);
+    toast('Order saved');
+  }
+  return true;
+}
 function editForm(o){if(o.productType&&o.productType!=='book')return openCustomSheet(o.productType,o);$('#detail-work').innerHTML=`<form id="edit-form" class="card"><h3>Edit order details</h3><div class="form-grid">${['customer','book','phone','email','owner','isbn'].map(k=>`<label>${k[0].toUpperCase()+k.slice(1)}<input name="${k}" value="${esc(o[k])}" ${['customer','book','owner'].includes(k)?'required':''} ${k==='email'?'type="email"':''}></label>`).join('')}<label>Pickup location${pickupSelect(o.location)}</label><label>Quantity<input name="quantity" type="number" min="1" max="10000" value="${o.quantity}" required></label>${paymentBox(o)}<label>Notify by<select name="channel">${['SMS','WhatsApp','Email','None'].map(c=>`<option ${c===o.channel?'selected':''}>${c}</option>`).join('')}</select></label>${customEditFields(o)}<label class="wide">Notes<textarea name="notes">${esc(o.notes)}</textarea></label></div><button class="primary">Save changes</button></form>`;if((o.productType||'book')==='book')bookTextDirection($('#edit-form'));bindPaymentBox($('#edit-form'));bindOrderSuggestions($('#edit-form'));$('#edit-form').onsubmit=async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(e.target));data.quantity=Number(data.quantity);data.depositAmount=Number(data.depositAmount||(data.payment==='Paid'?o.depositAmount:0)||0);if(o.productType&&o.productType!=='book')readCustomForm(e.target,data);await update(o,'edit',data);};}
-function manualStatusForm(o){$('#detail-work').innerHTML=`<form id="manual-status-form" class="card"><h3>Change order status</h3><label class="field-label">Status<select class="note-input" name="status" required>${[['ordered','Ordered'],['dispatched','On the way'],['received','Here in the shop']].map(([value,label])=>`<option value="${value}" ${o.status===value?'selected':''}>${label}</option>`).join('')}</select></label><label class="field-label">Changed by<input class="note-input" name="worker" value="${esc(authUser?.name||'')}" placeholder="Your name" required maxlength="100"></label><p>This changes the order status. Saved invoice counts and delivery reports stay as they are.</p><button class="primary">Save status</button></form>`;$('#manual-status-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);await update(o,'status',{status:f.get('status'),worker:f.get('worker')});};}
+function manualStatusForm(o){
+  const pane=$('#status-options'),trigger=$('#change-order-status');
+  const opening=pane.hidden;
+  pane.hidden=!opening;
+  trigger.setAttribute('aria-expanded',String(opening));
+  if(!opening)return;
+  const stages=[['new','To order'],['ordered','Ordered'],['dispatched','On the way'],['received','In the shop']];
+  const ready=['received','notified'].includes(o.status);
+  if(o.kind==='Customer' && ready)stages.push(['notified','Customer notified']);
+  if(o.status==='collected' || (ready && !needsCollectionPayment(o)))stages.push(['collected',o.kind==='Stock'?'Shelved':'Collected']);
+  pane.innerHTML=`<div class="quick-status-options" role="group" aria-label="Set order status">
+    ${stages.map(([stage,label])=>`<button type="button" class="secondary" data-status="${stage}" ${stage===o.status?'disabled aria-current="step"':''}>${esc(label)}</button>`).join('')}
+    </div>${ready&&needsCollectionPayment(o)?'<p>Mark paid in full to enable collection.</p>':''}`;
+  const buttons=[...pane.querySelectorAll('[data-status]')];
+  for(const b of buttons)b.onclick=async()=>{
+    buttons.forEach(button=>button.disabled=true);
+    const saved= b.dataset.status==='collected' ? await update(o,'collect') :
+      await update(o,'status',{status:b.dataset.status,worker:authUser?.name||'Shop counter'});
+    if(!saved && pane.isConnected)buttons.forEach(button=>button.disabled=button.dataset.status===o.status);
+  };
+  buttons.find(button=>!button.disabled)?.focus();
+}
 function draftForm(o){if(o.productType&&o.productType!=='book')return customDraft(o);const subject=o.reference+' — Supplier follow-up';const text=DeliveryChain.supplierFollowup(o);
 $('#detail-work').innerHTML=`<section class="card"><h3>Supplier email draft</h3><p>Copy this draft if you want to email the supplier.</p><label class="field-label">Subject<input class="note-input" dir="ltr" id="draft-subject" value="${esc(subject)}"></label><label class="field-label">Message<textarea class="note-input" dir="ltr" id="draft-body" rows="12">${esc(text)}</textarea></label><label class="field-label">Damage photo (optional)<input id="damage-photo" type="file" accept="image/*" capture="environment"></label><img id="photo-preview" class="photo-preview" alt="Damage photo preview" hidden><p class="photo-note">Photo preview only: not uploaded, saved or attached to Gmail in this version.</p><button class="secondary" id="copy-draft">Copy draft</button></section>`;$('#copy-draft').onclick=async()=>{try{await navigator.clipboard.writeText($('#draft-subject').value+'\n\n'+$('#draft-body').value);toast('Draft copied. Attach the photo yourself when sending.');}catch{toast('Select the draft text to copy it.');}};let objectUrl;$('#damage-photo').onchange=e=>{const file=e.target.files[0];if(!file)return;if(!file.type.startsWith('image/'))return toast('Choose an image file.');if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=URL.createObjectURL(file);$('#photo-preview').src=objectUrl;$('#photo-preview').hidden=false;};}
 function customerMessagingUrl(channel, recipient, message) {
@@ -360,7 +503,7 @@ $('#today').textContent=new Date().toLocaleDateString('en-GB',{weekday:'short',d
 document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>go(b.dataset.view));
 $('#new-order').onclick=()=>{if(['staff','chat'].includes(view))return newTeamTask();if(view==='deliveries')return uploadInvoice();if(productViews[view]&&productViews[view]!=='book')return openCustomSheet(productViews[view]);$('#order-form').reset();$('#product-type').value=productViews[view]||'book';$('#product-type').parentElement.hidden=true;$('#order-dialog').dir='rtl';$('#order-dialog h2').textContent=$('#new-order').textContent.replace('＋ ','');setCustomFields();refreshSupplierInputs();attachSupplierAdders($('#order-form'));bindOrderSuggestions($('#order-form'));if($('#product-type').value==='book')bookTextDirection($('#order-form'));$('#form-error').textContent='';$('#order-dialog').showModal();};
 $('#connections-button').onclick=$('#notice-connections').onclick=()=>openConnections();bindClose();
-$('#order-form').onsubmit=async e=>{e.preventDefault();const submit=e.target.querySelector('[type=submit]');submit.disabled=true;const data=Object.fromEntries(new FormData(e.target));data.quantity=Number(data.quantity);data.depositAmount=Number(data.depositAmount||0);try{readCustomForm(e.target,data);const o=await api('/api/orders',data);await load();view=orderView(o);history.replaceState(null,'','#'+view);tab='all';query='';supplier='';payment='';render();$('#order-dialog').close();showDetail(o.id);toast('New order saved');}catch(err){$('#form-error').textContent=err.message;}finally{submit.disabled=false;}};
+$('#order-form').onsubmit=async e=>{e.preventDefault();const submit=e.target.querySelector('[type=submit]');submit.disabled=true;const data=Object.fromEntries(new FormData(e.target));data.quantity=Number(data.quantity);data.depositAmount=Number(data.depositAmount||0);try{readCustomForm(e.target,data);const o=await api('/api/orders',data);await load();view=orderView(o);history.replaceState(null,'','#'+view);tab='open';query='';supplier='';payment='';render();$('#order-dialog').close();showDetail(o.id);toast('New order saved');}catch(err){$('#form-error').textContent=err.message;}finally{submit.disabled=false;}};
 (async()=>{try{if(window.shopReady)await window.shopReady;const status=await api('/api/auth/status');hostedStorage=status.storage==='supabase';authIsDemo=!!status.demo;$('.sample-pill').textContent=authIsDemo?'SAMPLE DATA':'SHARED SHOP';if(status.user)setIdentity(status);await load();await go(view);}catch(e){$('#content').innerHTML='<div class="card"><h3>Could not load your orders</h3><p>Check that the app server is running, then refresh. Your records have not been changed.</p></div>';$('#save-status').textContent='Connection unavailable';}})();
 setInterval(async()=>{if(pollBusy||document.body.classList.contains('auth-locked')||document.hidden||document.querySelector('dialog[open]')||document.activeElement?.matches('input,textarea,select'))return;pollBusy=true;try{await load();render();}catch{$('#save-status').textContent='Reconnecting…';}finally{pollBusy=false;}},15000);
 
