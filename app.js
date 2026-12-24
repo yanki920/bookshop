@@ -93,7 +93,9 @@ function paintDeliverySuggestions() {
   const dates = panel.querySelector('.suggestion-dates');
   let body, dateControl = '';
   if (authUser?.role !== 'manager') {
-    body = '<p>Sign in as Shop owner to check Lehmanns delivery emails automatically.</p>';
+    body = '<p>Lehmanns emails are checked every 15 minutes, even when the shop is closed. Matched deliveries appear on the customer order.</p>' +
+      '<p><a href="/api/device/deliveries">View current order statuses</a></p>' +
+      '<p>Sign in as Shop owner to review unmatched delivery items.</p>';
   } else if (deliverySuggestionError) {
     body = '<p role="status">' + esc(deliverySuggestionError) + '</p>';
   } else if (!deliverySuggestions) {
