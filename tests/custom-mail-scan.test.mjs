@@ -164,6 +164,7 @@ test('all connected mailboxes share one reconciliation; failed scans do not disc
   assert.equal((await run(now+900000)).errors,1);
   const status=await store.get('meta',customMailStatusId);
   assert.equal(status.lastSuccessAt,new Date(now).toISOString());
+  assert.deepEqual(status.issues,[{account:'Mailbox 2',action:'Retry pending'}]);
   assert.equal(applied,1);
   assert.equal(refreshed,1);
 });
@@ -187,6 +188,16 @@ test('production scheduled check is independent of optional generic supplier syn
   assert.equal(calls,0);
   assert.equal((await check({CONTEXT:'production'})).status,204);
   assert.equal(calls,1);
+  const save=patch=>store.transaction([],tx=>tx.put('meta',customMailStatusId,{
+    id:customMailStatusId,lastSuccessAt:new Date(Date.now()-180000).toISOString(),...patch}));
+  await save({});
+  await check({CONTEXT:'production'});
+  assert.equal(calls,1);
+  await save({pending:true});
+  await check({CONTEXT:'production'});
+  await save({errors:1});
+  await check({CONTEXT:'production'});
+  assert.equal(calls,3);
 });
 
 test('complete scan separates a matched stamp workflow from an unlinked pickup, including replayed approval messages',async()=>{

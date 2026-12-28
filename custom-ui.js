@@ -146,8 +146,9 @@ function customMailState(){
   if(reminderProblem)note='Could not load supplier reminders. Check the connection.';
   else if(!remindersLoaded)note='Loading mail check…';
   else if(!mailReminders.checkedAt)note='Waiting for the first automatic Gmail check.';
-  else if(mailReminders.errors||!mailReminders.mailboxes)note='Some mail could not be checked. Review Gmail connections.';
-  else if(mailReminders.pending)note='The first mail scan is still in progress.';
+  else if(!mailReminders.mailboxes)note='No connected mailboxes. Check Gmail connections.';
+  else if(mailReminders.errors)note='Mail check '+timestamp(mailReminders.checkedAt)+' · '+mailReminders.errors+' of '+mailReminders.mailboxes+' need a retry. '+(mailReminders.issues||[]).map(i=>i.account+' · '+i.action).join(' / ')+' · Retrying every 3 minutes.';
+  else if(mailReminders.pending)note='The mail scan is still in progress. It will resume within 3 minutes.';
   else note='Gmail checked '+timestamp(mailReminders.lastSuccessAt||mailReminders.checkedAt)+' · '+mailReminders.mailboxes+' mailboxes';
   return `<p class="work-check">${esc(note)} Mail is checked every 15 minutes. Messages are never sent automatically.</p>`;
 }

@@ -1,10 +1,10 @@
 import {configStatus,createHostedGmailService,gmailEncryptionKey,HostedGmailStore} from '../../hosted/gmail.mjs';
 import {SupabaseStore} from '../../hosted/store.mjs';
-import {syncCustomMail} from '../../hosted/custom-mail-scan.mjs';
+import {syncCustomMail,customMailStatusId} from '../../hosted/custom-mail-scan.mjs';
 
 // Stagger this check so it doesn't compete with the regular supplier scan
 // or the book shipment check. Netlify schedules published functions only.
-export const config={schedule:'4,19,34,49 * * * *'};
+export const config={schedule:'1,4,7,10,13,16,19,22,25,28,31,34,37,40,43,46,49,52,55,58 * * * *'};
 const defaults='info@tiferesjudaica.eu,yossi@tiferesjudaica.eu,books@tiferesjudaica.eu,tiferesjudaica@gmail.com';
 
 export function createCustomSupplierCheck({
@@ -24,6 +24,11 @@ export function createCustomSupplierCheck({
     try{
       const store=makeStore({url:env.SUPABASE_URL,key:env.SUPABASE_SERVICE_ROLE_KEY,fetchImpl:bounded});
       if(!await store.get('meta','initialized'))return new Response(null,{status:503});
+      // The normal interval is 15 minutes. Only resume sooner if an earlier
+      // scan ran out of time or a mailbox needs a retry.
+      const previous=await store.get('meta',customMailStatusId);
+      if(previous?.lastSuccessAt&&!previous.pending&&!previous.errors&&now()-Date.parse(previous.lastSuccessAt)<14*60000)
+        return new Response(null,{status:204});
       const mailboxes=(env.GMAIL_MAILBOXES||defaults).split(',').map(s=>s.toLowerCase().trim()).filter(Boolean);
       const cache=new HostedGmailStore(store,gmailEncryptionKey(env));
       const gmail=makeGmail({env,mailboxes,store:cache,fetcher:bounded});

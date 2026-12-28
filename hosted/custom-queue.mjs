@@ -58,7 +58,7 @@ export async function supplierFollowups(store,actor){
   const [queue,state]=await Promise.all([store.get('meta',queueId),store.get('meta',statusId)]);
   const manager=actor?.role==='manager';
   return {checkedAt:state?.checkedAt||null,lastSuccessAt:state?.lastSuccessAt||null,errors:state?.errors||0,
-    review:manager?state?.review||[]:[],pending:!!state?.pending,mailboxes:state?.mailboxes||0,manager,
+    review:manager?state?.review||[]:[],issues:state?.issues||[],pending:!!state?.pending,mailboxes:state?.mailboxes||0,manager,
     rows:(queue?.rows||[]).map(({mailbox,messageId,threadId,...row})=>manager?{...row,mailbox,messageId,threadId}:row)};
 }
 export async function dismissFollowup(store,actor,input){

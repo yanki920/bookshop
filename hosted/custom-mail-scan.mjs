@@ -113,7 +113,7 @@ export async function scanCustomMailbox({gmail,mailbox,shopAddresses,previous,no
   }
   const pending=sweep.listedIds.filter(id=>!events.has(id)&&!ignored.has(id));
   const batch=pending.slice(0,bodyLimit);
-  let failed=false;
+  let failed=false,failureStatus=0;
   for(let i=0;i<batch.length&&!signal.aborted;i+=4){
     const ids=batch.slice(i,i+4);
     const messages=await Promise.allSettled(ids.map(id=>source.customMessage(id)));
@@ -121,7 +121,7 @@ export async function scanCustomMailbox({gmail,mailbox,shopAddresses,previous,no
       const id=ids[index];
       if(result.status==='rejected'){
         if(result.reason?.status===404)ignored.add(id);
-        else failed=true;
+        else if(!signal.aborted){failed=true;failureStatus=result.reason?.status||0;}
         continue;
       }
       const message=verifiedCustomMessage(result.value,mailbox,shopAddresses);
@@ -137,7 +137,7 @@ export async function scanCustomMailbox({gmail,mailbox,shopAddresses,previous,no
   }
   const truncated=!sweep.complete||pending.some(id=>!events.has(id)&&!ignored.has(id));
   return {scanVersion,checkedAt:new Date(now).toISOString(),events:[...events.values()],ignoredIds:[...ignored],
-    failed,truncated,...(truncated?{sweep}:{})};
+    failed,failureStatus,truncated,...(truncated?{sweep}:{})};
 }
 
 // The event parser retains a bounded fragment for exact personalization matches.
@@ -154,16 +154,24 @@ export async function syncCustomMail({store,gmail,cache,now=Date.now(),parse=par
     scanCustomMailbox({gmail,mailbox,shopAddresses,now,signal,parse,bodyLimit,previous:previous[mailbox]})));
   const checkedAt=new Date(now).toISOString(),next={},events=[];
   let errors=0,pending=false;
+  const issues=[];
+  function issue(mailbox,status){
+    errors++;
+    const label=mailbox.split('@')[0];
+    issues.push({account:['info','books','yossi','tiferesjudaica'].includes(label)?label:'Mailbox '+(connected.indexOf(mailbox)+1),
+      action:status===401?'Reconnect Gmail':status===403?'Check Google access':'Retry pending'});
+  }
   for(const [i,snapshot] of snapshots.entries()){
     const mailbox=connected[i];
     if(snapshot.status==='rejected'){
-      errors++;
+      if(signal.aborted&&!snapshot.reason?.status?.toString().startsWith('4'))pending=true;
+      else issue(mailbox,snapshot.reason?.status);
       if(previous[mailbox])next[mailbox]=previous[mailbox];
       continue;
     }
     const {checkedAt:unused,...scan}=snapshot.value;
     next[mailbox]=scan;
-    if(scan.failed)errors++;
+    if(scan.failed)issue(mailbox,scan.failureStatus);
     pending||=scan.truncated;
     events.push(...scan.events);
   }
@@ -185,7 +193,7 @@ export async function syncCustomMail({store,gmail,cache,now=Date.now(),parse=par
     }));
   }
   const id=customMailStatusId;
-  const report={id,checkedAt,mailboxes:connected.length,errors,pending,events:events.length,updated};
+  const report={id,checkedAt,mailboxes:connected.length,errors,issues,pending,events:events.length,updated};
   await store.transaction(['meta'],tx=>{
     const current=tx.get('meta',id);
     if(current?.checkedAt>checkedAt)return;
