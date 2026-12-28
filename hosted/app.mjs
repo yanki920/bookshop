@@ -1,3 +1,4 @@
+import {supplierFollowups,dismissFollowup} from './custom-queue.mjs';
 import {deliveryReader} from './delivery-reader.mjs';
 import {compareDeliveries,createDeliveryScan} from './delivery-suggestions.mjs';
 import {readDeliveryScan} from './delivery-scan-cache.mjs';
@@ -47,6 +48,11 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  if(path==='/api/auth/people'&&request.method==='GET')return json((await store.list('profiles')).map(p=>({id:p.id,name:p.name,pinEnabled:!!p.pinHash})));
  const pinRoute=path.match(/^\/api\/auth\/users\/([a-z0-9_-]+)\/pin$/);if(pinRoute&&request.method==='POST'){if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);const input=await request.json(),existing=need(await store.get('profiles',pinRoute[1])),updated=await withPin(existing,input.pin);await store.transaction(['profiles','sessions'],tx=>{const current=need(tx.get('profiles',existing.id));tx.put('profiles',existing.id,{...current,pinSalt:updated.pinSalt,pinHash:updated.pinHash});for(const session of tx.list('sessions'))if(session.userId===existing.id)tx.delete('sessions',session.id);});return json(publicProfile(updated));}
  if(path==='/api/auth/status')return json({user:actor,needsSetup:false,demo:false,storage:'supabase'});
+ if(path==='/api/auth/custom-followups'){
+   if(request.method==='GET')return json(await supplierFollowups(store,actor));
+   if(request.method==='POST')return json(await dismissFollowup(store,actor,await request.json()));
+   throw new HostedError('Method not allowed.',405);
+ }
  if(path==='/api/auth/delete-record'&&request.method==='POST')return json(await deleteRecord(store,actor,await request.json()));
  if(path==='/api/auth/login'&&request.method==='POST'){const result=await login(request,await request.json(),store);return json({user:result.user,demo:false},200,{'Set-Cookie':cookie('bookshop_session',result.token,28800,request)});}
  if(path==='/api/auth/logout'&&request.method==='POST'){const token=cookies(request).bookshop_session;if(token)await store.transaction([],tx=>tx.delete('sessions',hash(token)));return json({signedOut:true},200,{'Set-Cookie':cookie('bookshop_session','',0,request)});}

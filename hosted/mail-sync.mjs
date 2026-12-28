@@ -1,3 +1,4 @@
+import {supplierAddresses} from './custom-mail.mjs';
 import {createHash} from 'node:crypto';
 import Custom from '../custom-orders.js';
 const norm=value=>String(value||'').trim().toLowerCase();
@@ -28,6 +29,7 @@ function productMatch(text,order){
 }
 export function emailOrderUpdate(message,order,supplier){
  if(!sameSender(message,supplier))return null;
+ if(supplierAddresses[order.productType]?.includes(norm(supplier?.email)))return null;
  const raw=currentMessage(message),text=terms(raw),refs=[...new Set((raw.match(/\bTF\s*[-‐‑–]\s*\d+\b/giu)||[]).map(terms))];
  const exact=refs.includes(terms(order.reference));
  // An explicit different reference outranks incidental product words in the email.

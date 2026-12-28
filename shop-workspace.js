@@ -15,6 +15,7 @@ function siblingsOf(o){return orderGroups(orders.filter(row=>orderKey(row)===ord
 function isBook(o){return (o.productType||'book')==='book';}
 function isAutomatic(o){return isBook(o)&&o.kind==='Customer'&&/^(lehmans|lehmanns)$/i.test(o.supplier?.trim());}
 function queueLabel(o){
+  const step=supplierStep(o);if(step)return step.label;
   if(o.kind==='Stock'&&o.status==='collected')return 'Shelved';
   if(o.status==='partial')return `${o.received} of ${o.quantity} received`;
   return labels[o.status]||o.status;
@@ -36,6 +37,7 @@ function statusExplanation(o){
   return '';
 }
 const shopIcons={
+  custom:'M4 20l1-5L17 3l4 4L9 19z M14 6l4 4 M12 20h9',
   home:'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
   orders:'M5 3h14v18H5z M9 7h6 M9 11h6 M9 15h3',
   new:'M4 3h2l2 12h10l2-8H7 M11 19a1 1 0 1 1-2 0 1 1 0 1 1 2 0 M19 19a1 1 0 1 1-2 0 1 1 0 1 1 2 0',
@@ -61,7 +63,7 @@ function shopNavigation(){
   const link=(key,name,icon=key)=>`<button type="button" data-space="${key}" class="${key===current?'active':''}" ${key===current?'aria-current="page"':''}>${shopIcon(icon)}${esc(name)}${key==='chat'?'<b id="team-unread"></b>':''}</button>`;
   document.body.classList.remove('area-home','menu-visible');
   document.body.dataset.area=areaFor(view);
-  $('#nav').innerHTML=link('home','Today')+link('open','Orders','orders')+link('new','To order')+link('dispatched','On the way')+link('ready','In the shop')+link('collected','History')+
+  $('#nav').innerHTML=link('home','Today')+link('open','Orders','orders')+link('custom','Custom orders')+link('new','To order')+link('dispatched','On the way')+link('ready','In the shop')+link('collected','History')+
     '<div class="nav-section">Shop</div>'+link('deliveries','Deliveries')+link('tasks','Follow-ups')+(manager?link('inbox','Supplier inbox'):'')+link('reports','Reports')+
     '<div class="nav-section">Team</div>'+link('staff','Staff tasks')+link('chat','Messages')+(manager?link('accounts','Workers & PINs'):'');
   document.querySelectorAll('[data-space]').forEach(b=>b.onclick=()=>openShopSpace(b.dataset.space));
@@ -75,7 +77,7 @@ function shopNavigation(){
   $('#connections-button').textContent='Settings & connections';
   renderSessionButton();
 }
-let deskCategory='all';
+let deskCategory='all',lastShopDay=CustomOrders.shopDay(new Date());
 async function openShopSpace(key) {
   document.body.classList.remove('menu-visible');
   if(!Object.hasOwn(shopQueues,key))return go(key);
@@ -102,7 +104,7 @@ function deskRows(){
 function deskGroups(rows){
   const groups=tab==='new'&&view!=='home'? [...new Set(rows.map(o=>o.supplier))].flatMap(name=>orderGroups(rows.filter(o=>o.supplier===name))) : orderGroups(rows);
   if(view==='home'&&!query) {
-    const priority=o=>alertFor(o)?0:o.status==='received'?1:o.status==='new'?2:3;
+    const priority=o=>alertFor(o)?.level==='red'?-1:alertFor(o)?0:o.status==='received'?1:o.status==='new'?2:3;
     const rank=lines=>Math.min(...lines.map(priority));
     groups.sort((a,b)=>rank(a)-rank(b)||a[0].createdAt.localeCompare(b[0].createdAt));
   }
@@ -118,13 +120,14 @@ function orderSlices(){
   }).join('')}</div>`;
 }
 function lineRow(o){
-  const code=[o.erplyCode,o.isbn].filter(Boolean).filter((v,i,a)=>a.indexOf(v)===i).join(' · ');
+  const code=(isBook(o)?[o.erplyCode,o.isbn]:[o.custom?.number1,o.custom?.number2,o.custom?.bagType,o.custom?.styleCode]).filter(Boolean).filter((v,i,a)=>a.indexOf(v)===i).join(' · ');
   const issue=alertFor(o),manual=o.manualStatus?.status===o.status;
-  const below=issue?.task||(manual?'Set by staff':o.lehmanns?.stage==='delivered'?'Delivered · '+date(o.lehmanns.at):o.status==='ordered'?'Awaiting dispatch'+(o.orderedAt?' · '+days(o.orderedAt)+'d':''):o.neededBy?'Needed '+date(o.neededBy):'');
+  const step=supplierStep(o);
+  const below=step?shortDue(step)+' · '+step.task:issue?.task||(manual?'Set by staff':o.lehmanns?.stage==='delivered'?'Delivered · '+date(o.lehmanns.at):o.status==='ordered'?'Awaiting dispatch'+(o.orderedAt?' · '+days(o.orderedAt)+'d':''):o.neededBy?'Needed '+date(o.neededBy):'');
   const button=o.status==='collected'?'View':o.status==='received'&&o.kind==='Customer'?'Contact':o.status==='notified'?'Collection':issue?'Review':'Open';
-  return `<div class="desk-line">
+  return `<div class="desk-line ${step?'work-'+step.level:''}">
     <input type="checkbox" data-select="${esc(o.id)}" aria-label="Select ${esc(o.reference)}" ${selected.has(o.id)?'checked':''}>
-    <button class="desk-title" data-open="${esc(o.id)}"><b dir="auto">${esc(o.book)}</b><small>${esc([o.quantity+' ×',code||'No item code',o.supplier||'No supplier'].join('  ·  '))}</small></button>
+    <button class="desk-title" data-open="${esc(o.id)}"><b dir="auto">${esc(o.book)}</b><small>${esc([o.quantity+' ×',code||'No item code',o.supplier||CustomOrders.suppliers[o.productType]||'No supplier'].join('  ·  '))}</small></button>
     <div class="desk-status"><button type="button" class="stage-select stage-${esc(o.status)}" data-change-status="${esc(o.id)}" aria-label="Change status of ${esc(o.reference)}" title="Change status">${esc(queueLabel(o))} <span>⌄</span></button>${below?`<small class="${issue?'attention-text':''}">${esc(below)}</small>`:''}</div>
     <span class="desk-pay ${esc(o.payment)}">${esc(paymentText(o))}</span>
     <button class="desk-open" data-open="${esc(o.id)}" aria-label="Open ${esc(o.reference)}">${button} ›</button>
@@ -150,7 +153,7 @@ function renderDesk(){
   const title=today?'Today':shopQueues[tab]||'Orders';
   $('#page-title').textContent=title;$('#breadcrumb').textContent=title;
   $('#new-order').textContent=category==='all'||category==='book'?'＋ New order':'＋ New '+CustomOrders.types[category].toLowerCase();
-  $('#content').innerHTML=orderSlices()+`<section class="desk">
+  $('#content').innerHTML=orderSlices()+(today?workSummary():'')+`<section class="desk">
     <div class="desk-heading"><h2>${today?(query?'Search results':'Needs attention'):(tab==='collected'?'Completed orders':'Customer orders')}</h2><span>${groups.length} order${groups.length!==1?'s':''} · ${rows.length} item${rows.length!==1?'s':''}</span><span class="unit-hint">Counts above are per item</span></div>
     <div class="desk-tools">
       <label class="desk-search">${shopIcon('search')}<input id="search" type="search" aria-label="Search orders" placeholder="Customer, phone, title, code or TF number" value="${esc(query)}"></label>
@@ -162,6 +165,7 @@ function renderDesk(){
     ${rows.length?`<div class="desk-caption"><label><input type="checkbox" id="select-all" aria-label="Select visible orders" ${rows.every(o=>selected.has(o.id))?'checked':''}> Select all</label>${selected.size?`<button id="print-selected" class="secondary">Print labels (${selected.size})</button>`:'<span>Click a status to change it</span>'}</div>`:''}
     ${deskList(groups)}</section>`;
   bindTable(rows);
+  if(today){$('[data-custom-desk]').onclick=()=>go('custom');loadReminders();}
   $('#supplier-excel').onclick=openSupplierExport;
   $('[data-add-supplier-list]').onclick=()=>addSupplierDialog(()=>renderOrders());
   const categoryFilter=$('#desk-category');

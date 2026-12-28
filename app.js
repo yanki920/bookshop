@@ -5,7 +5,7 @@ const money={Paid:'Paid',Unpaid:'Unpaid',Deposit:'Deposit paid'};
 const labels={new:'To order',ordered:'Ordered',dispatched:'On the way',partial:'Part received',received:'In the shop',notified:'Customer notified',collected:'Collected'};
 let gmailStatus=null,gmailResults=[];
 let hostedStorage=false,sharedRevision=-1,hostedInvoicesRevision=null;
-let orders=[],view=['home','orders','bags','stamps','plates','deliveries','staff','chat','accounts','tasks','inbox','reports'].includes(location.hash.slice(1))?location.hash.slice(1):'home',tab='open',query='',supplier='',payment='',selected=new Set(),currentId=null,pollBusy=false;
+let orders=[],view=['home','custom','orders','bags','stamps','plates','deliveries','staff','chat','accounts','tasks','inbox','reports'].includes(location.hash.slice(1))?location.hash.slice(1):'home',tab='open',query='',supplier='',payment='',selected=new Set(),currentId=null,pollBusy=false;
 let loadNumber=0;
 const days=date=>date?Math.max(0,Math.floor((Date.now()-new Date(date))/86400000)):0;
 const date=s=>s?new Date(s).toLocaleDateString('en-GB',{day:'numeric',month:'short'}):'—';
@@ -200,12 +200,12 @@ async function checkDeliverySuggestions() {
 function renderTasks(){const rows=orders.filter(o=>active(o)&&alertFor(o));$('#content').innerHTML=`<section class="card task-list"><div class="card-heading"><h3>Follow-ups assigned to your team</h3><span class="badge orange">${rows.length} open</span></div>${rows.map(o=>`<div class="follow-item"><span class="follow-icon ${alertFor(o).level}">!</span><div><strong>${esc(alertFor(o).task)} · ${esc(o.reference)}</strong><small>${esc(o.customer)} · ${esc(o.book)}<br>Assigned to ${esc(o.owner)} · ${esc(alertFor(o).text)}</small></div><button data-open="${o.id}">Open order →</button></div>`).join('')||'<div class="empty">No outstanding follow-ups.</div>'}<p class="hint">Orders needing supplier follow-up appear here with their responsible employee.</p></section>`;bindOpen();}
 function renderReports(){const month=new Date().toISOString().slice(0,7);const completed=orders.filter(o=>o.receivedAt&&o.receivedAt.startsWith(month));const avg=rows=>rows.length?(rows.reduce((sum,o)=>sum+(new Date(o.receivedAt)-new Date(o.createdAt))/86400000,0)/rows.length).toFixed(1)+' days':'—';const old=orders.filter(o=>active(o)&&days(o.createdAt)>7);$('#content').innerHTML=`<div class="bottom-grid"><div class="card"><div class="eyebrow">REQUEST → FIRST ARRIVAL · THIS MONTH</div><h1>${avg(completed)}</h1><p>Across ${completed.length} orders with an arrival recorded this month. Partial arrivals count as first arrival.</p></div><div class="card"><div class="eyebrow">OUTSTANDING MORE THAN A WEEK</div><h1>${old.length}</h1><p>Customer and stock requests still open after 7 calendar days.</p></div></div><section class="panel report-table"><table><thead><tr><th>Supplier</th><th>Arrived this month</th><th>Average request → arrival</th><th>Open orders</th></tr></thead><tbody>${supplierNames().map(s=>`<tr><td>${esc(s)}</td><td>${completed.filter(o=>o.supplier===s).length}</td><td>${avg(completed.filter(o=>o.supplier===s))}</td><td>${orders.filter(o=>active(o)&&o.supplier===s).length}</td></tr>`).join('')}</tbody></table></section><section class="panel report-table"><div class="card-heading card"><h3>Open more than a week</h3></div>${table(old)}</section>`;bindTable(old);}
 function areaFor(v){return ['staff','chat','accounts'].includes(v)?'team':v==='deliveries'?'deliveries':'orders';}
-function render(){bookPageDirection();if(view==='accounts'&&authUser?.role!=='manager')view='staff';if(view!=='home'&&!allowedArea(areaFor(view)))view=allowedArea('team')?'staff':'home';if(view==='home'){renderToday();return;}$('#new-order').hidden=view==='accounts';$('.notice').hidden=true;shopNavigation();const titles={staff:['My tasks','Your work, one clear next step at a time.'],chat:['Messages','Send a message or assign a task in a conversation.'],accounts:['Workers & passwords','Personal access for your team.'],inbox:['Supplier inbox','Supplier messages for customer ordering.'],orders:['Book orders','Book requests, ordering and collection.'],bags:['Tefillin bag orders','Custom bag requests.'],stamps:['Stamp orders','Custom stamp requests.'],plates:['Door plate orders','Custom door plate requests.'],deliveries:['Deliveries','Check complete supplier invoices. Stock and customer labels stay separate.'],tasks:['Supplier follow-ups','Customer-order delays that need attention.'],reports:['Customer-order reports','Processing times and outstanding customer orders.']};$('#new-order').textContent=['staff','chat'].includes(view)?'＋ New task':view==='deliveries'?'＋ Upload invoice':productViews[view]?'＋ New '+({book:'book order',bag:'tefillin bag order',stamp:'stamp order',plate:'door plate order'}[productViews[view]]):'＋ New order';$('#page-title').textContent=titles[view][0];$('#page-description').textContent=titles[view][1];$('#breadcrumb').textContent=titles[view][0];$('#stats').hidden=true;$('#stats').innerHTML='';document.body.classList.toggle('order-workspace',!!productViews[view]);({staff:renderStaffTasks,chat:renderTeamChat,accounts:renderAccounts,inbox:renderInbox,orders:renderOrders,bags:renderOrders,stamps:renderOrders,plates:renderOrders,deliveries:renderDeliveries,tasks:renderTasks,reports:renderReports}[view])();document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>go(b.dataset.go));}
+function render(){bookPageDirection();if(view==='accounts'&&authUser?.role!=='manager')view='staff';if(view!=='home'&&!allowedArea(areaFor(view)))view=allowedArea('team')?'staff':'home';if(view==='home'){renderToday();return;}$('#new-order').hidden=['accounts','custom'].includes(view);$('.notice').hidden=true;shopNavigation();const titles={custom:['Custom orders','Check proofs, pickups and transport.'],staff:['My tasks','Your work, one clear next step at a time.'],chat:['Messages','Send a message or assign a task in a conversation.'],accounts:['Workers & passwords','Personal access for your team.'],inbox:['Supplier inbox','Supplier messages for customer ordering.'],orders:['Book orders','Book requests, ordering and collection.'],bags:['Tefillin bag orders','Custom bag requests.'],stamps:['Stamp orders','Custom stamp requests.'],plates:['Door plate orders','Custom door plate requests.'],deliveries:['Deliveries','Check complete supplier invoices. Stock and customer labels stay separate.'],tasks:['Supplier follow-ups','Customer-order delays that need attention.'],reports:['Customer-order reports','Processing times and outstanding customer orders.']};$('#new-order').textContent=['staff','chat'].includes(view)?'＋ New task':view==='deliveries'?'＋ Upload invoice':productViews[view]?'＋ New '+({book:'book order',bag:'tefillin bag order',stamp:'stamp order',plate:'door plate order'}[productViews[view]]):'＋ New order';$('#page-title').textContent=titles[view][0];$('#page-description').textContent=titles[view][1];$('#breadcrumb').textContent=titles[view][0];$('#stats').hidden=true;$('#stats').innerHTML='';document.body.classList.toggle('order-workspace',!!productViews[view]);({custom:renderCustomDesk,staff:renderStaffTasks,chat:renderTeamChat,accounts:renderAccounts,inbox:renderInbox,orders:renderOrders,bags:renderOrders,stamps:renderOrders,plates:renderOrders,deliveries:renderDeliveries,tasks:renderTasks,reports:renderReports}[view])();document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>go(b.dataset.go));}
 async function go(v){if(areaFor(v)==='team'&&!authUser){if(!await ensureSignedIn())v='home';}if(v!==view){deskCategory=productViews[v]||'all';tab='open';query='';supplier='';payment='';}view=v;if(areaFor(v)==='orders')await load();selected.clear();history.replaceState(null,'','#'+v);render();}
 window.addEventListener('hashchange',()=>{
   const target=location.hash.slice(1);
   if(Object.hasOwn(shopQueues,target))return openShopSpace(target);
-  go(['orders','bags','stamps','plates','deliveries','staff','chat','accounts','tasks','inbox','reports'].includes(target)?target:'home');
+  go(['custom','orders','bags','stamps','plates','deliveries','staff','chat','accounts','tasks','inbox','reports'].includes(target)?target:'home');
 });
 function bindOpen(){document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>showDetail(b.dataset.open));}
 function bindTable(rows){bindOpen();document.querySelectorAll('[data-change-status]').forEach(b=>b.onclick=()=>{showDetail(b.dataset.changeStatus);$('#detail-content .status-track button:not(:disabled)')?.focus({preventScroll:true});});const all=$('#select-all');if(all)all.onchange=()=>{rows.forEach(o=>all.checked?selected.add(o.id):selected.delete(o.id));render();};document.querySelectorAll('[data-select]').forEach(c=>c.onchange=()=>{c.checked?selected.add(c.dataset.select):selected.delete(c.dataset.select);render();});document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;selected.clear();render();});if($('#search'))$('#search').oninput=e=>{const cursor=e.target.selectionStart;query=e.target.value;selected.clear();renderOrders();$('#search').focus();$('#search').setSelectionRange(cursor,cursor);};if($('#supplier-filter'))$('#supplier-filter').onchange=e=>{supplier=e.target.value;selected.clear();render();};if($('#payment-filter'))$('#payment-filter').onchange=e=>{payment=e.target.value;selected.clear();render();};if($('#export'))$('#export').onclick=()=>location.assign('/api/export');if($('#print-selected'))$('#print-selected').onclick=()=>printLabels(orders.filter(o=>selected.has(o.id)));}
@@ -233,9 +233,9 @@ function detailActions(o) {
     else actions.push(['collect',o.kind==='Stock'?'Mark shelved':'Mark collected']);
   }
   if (o.productType==='bag') actions.push(['set-bag-price',o.custom?.customerPrice==null?'Set customer price':'Change customer price']);
-  if (o.status==='new' && manualSupplier) actions.push(['place-order','Record placed order']);
-  if (o.status==='ordered' && manualSupplier) actions.push(['dispatch',o.supplier==='Friedman'?'Record invoice / dispatch':'Record dispatch']);
-  if (['ordered','dispatched','partial','received'].includes(o.status)) actions.push(['receive','Open delivery checklist']);
+  if (o.status==='new' && manualSupplier && isBook(o)) actions.push(['place-order','Record placed order']);
+  if (o.status==='ordered' && manualSupplier && isBook(o)) actions.push(['dispatch',o.supplier==='Friedman'?'Record invoice / dispatch':'Record dispatch']);
+  if (isBook(o)&&['ordered','dispatched','partial','received'].includes(o.status)) actions.push(['receive','Open delivery checklist']);
   let primary='';
   if (ready) primary=actions[0][0];
   else if (o.status!=='collected' && o.productType==='bag' && o.custom?.customerPrice==null) primary='set-bag-price';
@@ -265,9 +265,9 @@ function showDetail(id) {
   const all=siblingsOf(o),multi=all.length>1;
   const stage=queueLabel(o);
   const actions=detailActions(o);
-  const fields=[['Supplier',o.supplier||'Not set'],['Code',o.erplyCode||o.isbn||'Not recorded'],['Quantity',o.quantity],['Payment',paymentText(o)],
+  const fields=[['Supplier',o.supplier||'Not set'],[isBook(o)?'Code':'Model',isBook(o)?o.erplyCode||o.isbn||'Not recorded':[o.custom?.number1,o.custom?.number2,o.custom?.bagType,o.custom?.styleCode].filter(Boolean).join(' · ')],['Quantity',o.quantity],['Payment',paymentText(o)],
     ['Pickup location',o.location||'Not assigned'],['Phone',o.phone||'Not recorded']];
-  const help=statusExplanation(o);
+  const help=supplierStep(o)?'':statusExplanation(o);
   const contact=customerContact(o);
   const custom=o.productType && o.productType!=='book';
   const supplierEvidence=lehmannsEvent(o);
@@ -286,6 +286,7 @@ function showDetail(id) {
           <div class="order-stage-row"><div><span class="order-caption">Item status</span><h3>${esc(stage)}</h3></div>
             <div class="order-stage-buttons"><button type="button" class="secondary" id="edit-order">Edit details</button>${actions.primary}</div></div>
           ${quickStatus(o)}
+          ${custom?customStagePanel(o):''}
           ${help?`<p>${esc(help)}</p>`:''}${stageFromEmail?supplierEvidence:''}
           ${ready&&needsCollectionPayment(o)?'<p>Mark paid in full to enable collection.</p>':''}
           ${multi?'<button type="button" class="order-delete-link" id="delete-order">Remove this book</button>':''}
@@ -302,9 +303,9 @@ function showDetail(id) {
           <form id="note-form"><label class="field-label">Add a note<textarea class="note-input" dir="auto" name="note" required></textarea></label><button class="secondary" type="submit">Save note</button></form>
         </div></details>
         <details class="order-disclosure"><summary>More actions</summary><div class="order-section-content" data-actions><div class="order-secondary-actions">
-          ${actions.other}${customActions(o)}
+          ${actions.other}
           <button type="button" class="secondary" id="print-one">Print stickers</button>
-          <button type="button" class="secondary" id="draft-email">Draft supplier email</button>
+          ${custom?'':'<button type="button" class="secondary" id="draft-email">Draft supplier email</button>'}
         </div>${closed?contact:''}</div></details>
         <div id="detail-work"></div>
       </div>
@@ -337,7 +338,10 @@ function showDetail(id) {
     attachSupplierAdders($('#place-form'));
     $('#place-form').onsubmit=async e=>{e.preventDefault();await update(o,'order',{supplier:new FormData(e.target).get('supplier')});};
   });
-  dialog.querySelectorAll('[data-custom-action]').forEach(b=>b.onclick=()=>update(o,b.dataset.customAction));
+  dialog.querySelectorAll('[data-custom-action]').forEach(b=>b.onclick=async()=>{
+    if(b.dataset.customAction==='proof-approved'&&!confirm('Did you already approve this proof with the supplier? This records your reply only.'))return;
+    b.disabled=true;if(!await update(o,b.dataset.customAction))b.disabled=false;
+  });
   bind('#dispatch',()=>update(o,'dispatch'));
   bind('#receive',()=>openOrderDelivery(o));
   bind('#mark-paid',()=>update(o,'edit',{payment:'Paid'}));
@@ -347,6 +351,7 @@ function showDetail(id) {
   bind('#delete-order',()=>confirmDeleteOrder(o));
   bindWork('#set-bag-price',()=>setBagPrice(o));
   bindWork('#edit-order',()=>editForm(o));
+  bindWork('#transport-details',()=>transportForm(o));
   bindWork('#draft-email',()=>draftForm(o));
   $('#note-form').onsubmit=async e=>{e.preventDefault();await update(o,'note',{note:new FormData(e.target).get('note')});};
 }
@@ -501,7 +506,7 @@ $('#new-order').onclick=()=>{if(['staff','chat'].includes(view))return newTeamTa
 $('#connections-button').onclick=$('#notice-connections').onclick=()=>openConnections();bindClose();
 
 (async()=>{try{if(window.shopReady)await window.shopReady;const status=await api('/api/auth/status');hostedStorage=status.storage==='supabase';authIsDemo=!!status.demo;$('.sample-pill').textContent=authIsDemo?'SAMPLE DATA':'SHARED SHOP';if(status.user)setIdentity(status);await load();const queue=location.hash.slice(1);if(Object.hasOwn(shopQueues,queue))await openShopSpace(queue);else await go(view);}catch(e){$('#content').innerHTML='<div class="card"><h3>Could not load your orders</h3><p>Check that the app server is running, then refresh. Your records have not been changed.</p></div>';$('#save-status').textContent='Connection unavailable';}})();
-setInterval(async()=>{if(pollBusy||document.body.classList.contains('auth-locked')||document.hidden||document.querySelector('dialog[open]')||document.activeElement?.matches('input,textarea,select'))return;pollBusy=true;try{const before=sharedRevision;await load();if(!isDesk()||!hostedStorage||sharedRevision!==before)render();}catch{$('#save-status').textContent='Reconnecting…';}finally{pollBusy=false;}},15000);
+setInterval(async()=>{if(pollBusy||document.body.classList.contains('auth-locked')||document.hidden||document.querySelector('dialog[open]')||document.activeElement?.matches('input,textarea,select'))return;pollBusy=true;try{const before=sharedRevision;await load();if(view==='home')loadReminders();if(!isDesk()||!hostedStorage||sharedRevision!==before||lastShopDay!==CustomOrders.shopDay(new Date())){lastShopDay=CustomOrders.shopDay(new Date());render();}}catch{$('#save-status').textContent='Reconnecting…';}finally{pollBusy=false;}},15000);
 
 function renderInbox(){
  const st=gmailStatus;$('#content').innerHTML=`<section class="card"><div class="card-heading"><h3>Shop mailboxes</h3><button class="secondary" id="refresh-mailboxes">Refresh status</button><button class="primary" id="check-supplier-mail">Check supplier updates</button></div><p>Read supplier emails and create reply drafts in the receiving account. This app has no send-email function.</p>${st?.configured?`<p class="hint">${st.scheduled?(st.lastScheduledCheck?'Last scheduled check: '+esc(timestamp(st.lastScheduledCheck))+(st.lastScheduledErrors?' · review needed':''):'Scheduled checks enabled; no completed run recorded yet.'):'Automatic checks are off. Use Check supplier updates to scan.'}</p>`:''}<p class="hint" id="supplier-mail-review" role="status"></p>${!st?'<p>Loading connection status…</p>':''}${st&&!st.configured?'<p class="hint">Google app setup is required: an OAuth client ID, client secret and registered callback address. Your Gmail chat plugin is separate. These mailboxes are not connected yet.</p>':''}<div class="mailbox-grid">${(st?.accounts||[]).map(a=>`<div class="integration"><b>${esc(a.email)}</b><span>${a.connected?'Authorised':'Not connected'}</span><p>${a.connected?'Google permission saved for this mailbox.':'Approve this Google account once to enable reading and draft creation.'}</p><button class="secondary" data-gmail-connect="${esc(a.email)}" ${!st?.configured?'disabled':''}>${a.connected?'Reconnect Google account':'Connect Google account'}</button></div>`).join('')}${st&&!st.accounts?.length?'<p>No mailbox list is configured on this server yet.</p>':''}</div></section><section class="card inbox-search"><h3>Find a supplier email</h3><form id="gmail-search" class="toolbar"><label class="search"><input name="query" aria-label="Supplier email search" required placeholder="Supplier name, email or order reference"></label><select name="email" aria-label="Search mailbox"><option value="">All authorised mailboxes</option>${(st?.accounts||[]).filter(a=>a.connected).map(a=>`<option>${esc(a.email)}</option>`).join('')}</select><button class="primary" ${!st?.accounts?.some(a=>a.connected)?'disabled':''}>Search emails</button></form><p class="hint">Searching does not mark messages read. Email content is shown as plain text. Order-reference matches are suggestions for staff to review.</p><div id="gmail-results">${gmailResults.map((m,i)=>{const refs=(m.subject+' '+m.text).match(/\bTF-\d+\b/g)||[];const matches=orders.filter(o=>refs.includes(o.reference));return `<div class="follow-item"><span class="follow-icon">✉</span><div><strong>${esc(m.subject||'(No subject)')}</strong><small>${esc(m.mailbox)} · ${esc(m.from)}<br>${matches.length?'Possible order: '+matches.map(o=>esc(o.reference)).join(', '):'No exact order reference matched — review manually'}</small></div><button data-gmail-message="${i}">Read & draft →</button></div>`;}).join('')}</div></section>`;

@@ -73,6 +73,28 @@ export function createHostedGmailService({env=process.env,mailboxes=[],store,fet
     if(!/^[a-zA-Z0-9_-]+$/.test(id))throw new GmailError('Invalid message identifier.');
     return deliveryParts(await read('/'+id+'?format=full'));
    },
+   // Internal scheduled reader. Do not expose the supplier thread or delivery
+   // headers through the general message API. Never fetch attachment content.
+   async customMessage(id){
+    if(!/^[a-zA-Z0-9_-]+$/.test(id))throw new GmailError('Invalid message identifier.');
+    const m=await read('/'+id+'?format=full');
+    if(m.id!==id)throw new GmailError('Unexpected message identifier.');
+    const headers=m.payload?.headers||[];
+    const single=name=>{
+     const match=headers.filter(h=>h.name.toLowerCase()===name);
+     return match.length===1?match[0].value:'';
+    };
+    const attachmentNames=[],parts=[m.payload];
+    while(parts.length&&attachmentNames.length<20){
+     const part=parts.pop();
+     if(!part||part.mimeType==='message/rfc822')continue;
+     if(part.filename)attachmentNames.push(part.filename.slice(0,240));
+     else if(part.parts)parts.push(...part.parts);
+    }
+    return {...deliveryParts(m),id,threadId:m.threadId,labelIds:m.labelIds||[],
+      from:single('from'),to:single('to'),rfcMessageId:single('message-id'),
+      inReplyTo:single('in-reply-to'),attachmentNames};
+   },
   };
  }
  async function message(email,id,{metadataOnly=false}={}){const m=await rawMessage(email,id,metadataOnly);const headers=Object.fromEntries((m.payload?.headers||[]).map(h=>[h.name.toLowerCase(),h.value]));return {mailbox:account(email),id:m.id,threadId:m.threadId,subject:headers.subject||'',from:headers.from||'',replyTo:headers['reply-to']||headers.from||'',messageId:headers['message-id']||'',references:headers.references||'',receivedAt:Number(m.internalDate),snippet:m.snippet||'',preview:metadataOnly,invoiceAttachments:metadataOnly?[]:invoiceParts(m.payload).map(p=>({partId:partKey(p),name:p.filename,mimeType:p.mimeType,size:Number(p.body.size)})),text:metadataOnly?'':textBody(m.payload).slice(0,200000)};}

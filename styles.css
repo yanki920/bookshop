@@ -383,3 +383,59 @@ body .order-delete-link{font-size:13px}
   .desk-search input{font-size:13px}
   body .shell{overflow:visible}
 }
+
+
+/* Supplier follow-ups. A supplier pickup is distinct from an in-store pickup. */
+@media screen {
+.work-orange{--work-accent:#a65d0b;--work-fill:#fff7e9;--work-bar:#e29b3d}
+.work-red{--work-accent:#a42a26;--work-fill:#fff2f0;--work-bar:#c44236}
+.work-normal{--work-accent:#356159;--work-fill:#f2f8f6;--work-bar:#85afa6}
+.work-summary,.work-item,.supplier-banner,.supplier-step,.supplier-tile{border-radius:11px;border:1px solid var(--line);background:white;color:var(--ink)}
+.work-summary,.supplier-step>div:first-child,.supplier-tile>div,.supplier-buttons{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.work-summary{margin:-8px 0 20px;padding:12px 16px;width:100%;text-align:left;border-left:4px solid var(--work-bar,#45927b)}
+.work-summary:hover{border-color:#81b3a4}
+.work-summary small,.supplier-tile small,.work-item small,.order-detail .supplier-step small{display:block;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.work-summary strong,.work-due,.supplier-step>div:first-child b{color:var(--work-accent,var(--green));font-size:14px;font-weight:650}
+.work-summary strong{flex-shrink:0}
+.supplier-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.supplier-tile{padding:17px 18px;display:flex;flex-direction:column;align-items:stretch;gap:5px}
+.supplier-tile>div{margin-top:auto;padding-top:7px;flex-wrap:wrap}
+.supplier-tile .secondary,.supplier-tile .text-button{margin:0;font-size:14px}
+.work-section h2,.supplier-tile h2{font-size:19px;margin:0;letter-spacing:-.3px}
+.work-section h2 small{font-size:13px;padding:1px 8px;border-radius:6px;background:#deebe5;margin-left:6px}
+.work-section>p,.work-check,.supplier-tile p{font-size:14px;color:var(--muted);margin:7px 0}
+.work-section{margin-top:24px}
+.work-item{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(120px,auto);gap:14px;align-items:center;padding:14px 18px;margin-top:9px;border-left:4px solid var(--work-bar)}
+.work-item p{font-size:14px;color:var(--muted);margin:5px 0 0}
+.work-item b,.supplier-step strong{font-size:16px;font-weight:650;overflow-wrap:anywhere}
+.work-due{padding:6px 9px;border-radius:7px;background:var(--work-fill)}
+.work-item .supplier-buttons{flex-direction:column;gap:4px}
+.desk-line.work-red,.desk-line.work-orange{border-left:4px solid var(--work-bar)}
+.desk-line.work-red .stage-select,.desk-line.work-orange .stage-select{color:var(--work-accent);background:var(--work-fill)}
+.desk-line .desk-status .attention-text{color:var(--work-accent,#994525);font-weight:600}
+.supplier-step,.supplier-banner{margin-top:12px;background:white;padding:14px;border-left:4px solid var(--work-bar)}
+.supplier-banner{background:#edf6f1;font-size:14px;margin:0 0 14px;border-color:#d0e7dd;overflow-wrap:anywhere}
+.supplier-step>div:first-child b{white-space:nowrap}
+.supplier-buttons{flex-wrap:wrap;justify-content:flex-start;margin:8px 0}
+body .supplier-buttons .secondary,.supplier-buttons .primary{display:inline-flex;align-items:center;text-decoration:none;min-height:38px;padding:8px 12px;margin:0;font-size:14px}
+body .order-detail .transport-note{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+body .order-detail .supplier-step{overflow-wrap:anywhere}
+body .order-detail .supplier-step small{margin-top:6px}
+#custom-draft-body{margin-bottom:10px}
+#custom-draft-alert{color:var(--red)}
+@media(max-width:1040px){.supplier-tile{padding:12px}.supplier-tile .secondary{padding:8px}.work-item{padding:12px}}
+@media(max-width:770px){
+  .supplier-grid{grid-template-columns:1fr;gap:9px}
+  .supplier-tile{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:6px}
+  .supplier-tile p,.supplier-tile small{grid-column:1;font-size:12px;margin:0}
+  .supplier-tile>div{grid-column:2;grid-row:1/4;align-self:center;flex-direction:column-reverse;gap:4px;margin:0;padding-top:0}
+  .supplier-tile h2{font-size:16px}
+  .work-item{grid-template-columns:1fr auto;gap:6px}
+  .work-item>div:first-child{grid-column:1/3}
+  .work-item .supplier-buttons{margin:0}
+  .work-summary{margin:0 0 17px;gap:5px;padding:10px 12px}
+  .work-summary strong{font-size:13px;white-space:normal;max-width:98px}
+  .work-due{font-size:13px;justify-self:start}
+  .supplier-step>div:first-child{align-items:flex-start;flex-direction:column;gap:3px}
+}
+}

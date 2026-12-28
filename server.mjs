@@ -207,7 +207,8 @@ if(input.action==='edit'){applyOrderFields(o,input);Object.assign(o,CustomOrders
 else if(input.action==='status'){note=CustomOrders.changeStatus(o,input.status,input.worker,now());}
 else if(input.action==='price'){note=CustomOrders.setPrice(o,input.customerPrice);}
 else if(input.action==='order'){if(o.status!=='new')throw Error('This order is already placed.');if(!input.supplier)throw Error('Choose a supplier.');o.supplier=input.supplier;valid(o);o.status='ordered';o.orderedAt=now();note=`Order placed with ${o.supplier}`;}
-else if(['supplier-confirmed','supplier-ready'].includes(input.action)){note=CustomOrders.progress(o,input.action,now());}
+else if(input.action==='transport'){note=CustomOrders.recordTransport(o,input,now());}
+else if(['proof-received','proof-approved','supplier-confirmed','supplier-ready'].includes(input.action)){note=CustomOrders.progress(o,input.action,now());}
 else if(input.action==='dispatch'){if(o.status!=='ordered')throw Error('Only placed orders can be dispatched.');o.status='dispatched';o.dispatchedAt=now();note=o.supplier==='Friedman'?'Invoice recorded manually · dispatched':'Dispatch confirmation recorded manually';}
 else if(input.action==='receive'){
 if(!['ordered','dispatched','partial','received'].includes(o.status))throw Error('This order cannot be checked in.');
@@ -221,7 +222,7 @@ else if(input.action==='note'){if(!String(input.note||'').trim())throw Error('En
 else throw Error('Unknown action.');
 const previous=JSON.parse(row.document),at=now();
 o.version++;
-o.history.push({at,text:note,by:input.action==='status'?o.manualStatus.by:o.owner,...(input.action==='note'?{kind:'note'}:{})});
+o.history.push({at,text:note,by:input.action==='status'?o.manualStatus.by:o.owner,...(input.action==='transport'?{kind:'note',transport:true}:input.action==='note'?{kind:'note'}:{})});
 const next=CustomOrders.syncTask(teamState(),o,at);
 inBookTransaction(tx=>{
   if(input.action==='edit')syncBookContacts(tx,previous,o,at);
