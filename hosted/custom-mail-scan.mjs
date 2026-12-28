@@ -149,6 +149,7 @@ export async function syncCustomMail({store,gmail,cache,now=Date.now(),parse=par
   const {accounts}=await gmail.status();
   const connected=accounts.filter(a=>a.connected).map(a=>a.email);
   const shopAddresses=accounts.map(a=>a.email);
+  const paused=accounts.filter(a=>a.needsReconnect).length;
   const previous=await cache.get(checkpointId)||{};
   const snapshots=await Promise.allSettled(connected.map(mailbox=>
     scanCustomMailbox({gmail,mailbox,shopAddresses,now,signal,parse,bodyLimit,previous:previous[mailbox]})));
@@ -193,7 +194,7 @@ export async function syncCustomMail({store,gmail,cache,now=Date.now(),parse=par
     }));
   }
   const id=customMailStatusId;
-  const report={id,checkedAt,mailboxes:connected.length,errors,issues,pending,events:events.length,updated};
+  const report={id,checkedAt,mailboxes:connected.length,paused,errors,issues,pending,events:events.length,updated};
   await store.transaction(['meta'],tx=>{
     const current=tx.get('meta',id);
     if(current?.checkedAt>checkedAt)return;

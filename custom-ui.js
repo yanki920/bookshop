@@ -146,11 +146,13 @@ function customMailState(){
   if(reminderProblem)note='Could not load supplier reminders. Check the connection.';
   else if(!remindersLoaded)note='Loading mail check…';
   else if(!mailReminders.checkedAt)note='Waiting for the first automatic Gmail check.';
-  else if(!mailReminders.mailboxes)note='No connected mailboxes. Check Gmail connections.';
+  else if(!mailReminders.mailboxes)note='No active mailboxes. Sign in as Shop owner and reconnect Gmail.';
   else if(mailReminders.errors)note='Mail check '+timestamp(mailReminders.checkedAt)+' · '+mailReminders.errors+' of '+mailReminders.mailboxes+' need a retry. '+(mailReminders.issues||[]).map(i=>i.account+' · '+i.action).join(' / ')+' · Retrying every 3 minutes.';
   else if(mailReminders.pending)note='The mail scan is still in progress. It will resume within 3 minutes.';
   else note='Gmail checked '+timestamp(mailReminders.lastSuccessAt||mailReminders.checkedAt)+' · '+mailReminders.mailboxes+' mailboxes';
-  return `<p class="work-check">${esc(note)} Mail is checked every 15 minutes. Messages are never sent automatically.</p>`;
+  const reconnect=mailReminders.paused||mailReminders.issues?.some(i=>i.action==='Reconnect Gmail');
+  if(mailReminders.paused&&mailReminders.mailboxes)note+=' · '+mailReminders.paused+' need reconnection.';
+  return `<p class="work-check">${esc(note)} ${reconnect?'<button class="text-button" id="custom-mailboxes">Shop mailboxes ↗</button> ':''}Mail is checked every 15 minutes. Messages are never sent automatically.</p>`;
 }
 function workCompare(a,b){return a.step.due.localeCompare(b.step.due)||String(workDate(a.o)).localeCompare(String(workDate(b.o)));}
 function renderCustomDesk(){
@@ -191,6 +193,12 @@ function renderCustomDesk(){
   ${unlinked.length?section('Check unlinked emails',unlinked,true):''}
   ${(mailReminders.review||[]).length?`<p class="work-check">Conflicting references · check ${esc([...new Set(mailReminders.review.flatMap(r=>r.references||[]))].join(', ')||'supplier correspondence')} in Gmail.</p>`:''}
   ${future.length?section('Coming up',future):''}`;
+  const reconnect=$('#custom-mailboxes');
+  if(reconnect)reconnect.onclick=async()=>{
+    if(!authUser&&!await ensureSignedIn())return;
+    if(authUser?.role!=='manager')return toast('Sign in as Shop owner to manage Gmail.');
+    await go('inbox');await refreshMailboxes();
+  };
   bindOpen();
   document.querySelectorAll('[data-new-type]').forEach(b=>b.onclick=()=>openCustomSheet(b.dataset.newType));
   document.querySelectorAll('[data-show-type]').forEach(b=>b.onclick=()=>go(workView[b.dataset.showType]));

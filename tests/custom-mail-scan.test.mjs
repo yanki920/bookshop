@@ -169,6 +169,33 @@ test('all connected mailboxes share one reconciliation; failed scans do not disc
   assert.equal(refreshed,1);
 });
 
+test('An expired Google grant is isolated and the other mailbox can continue with no manual scan',async()=>{
+  const store=new MemoryStore(),cache=new HostedGmailStore(store,gmailEncryptionKey(env));
+  const expired={refreshToken:'revoked-example',accessToken:'old-example',expires:0};
+  const valid={refreshToken:'current-example',accessToken:'active-example',expires:now+3600000};
+  await cache.set(mailbox,expired);
+  await cache.set(mailboxB,valid);
+  let attempts=0;
+  const gmail=createHostedGmailService({env,store:cache,mailboxes:[mailbox,mailboxB],clock:()=>now,
+    fetcher:async url=>{
+      if(url.includes('/token')){attempts++;return Response.json({error:'invalid_grant'},{status:400});}
+      return Response.json({messages:[]});
+    }});
+  const run=stamp=>syncCustomMail({store,cache,gmail,now:stamp});
+  const first=await run(now);
+  assert.equal(first.errors,1);
+  assert.equal(first.issues[0].action,'Reconnect Gmail');
+  assert.deepEqual((await gmail.status()).accounts[0],{email:mailbox,connected:false,needsReconnect:true});
+  const retry=await run(now+180000);
+  assert.equal(retry.paused,1);
+  assert.equal(retry.mailboxes,1);
+  assert.equal(retry.errors,0);
+  assert.equal(attempts,1);
+  await cache.set(mailbox,valid);
+  await cache.markExpired(mailbox,expired);
+  assert.equal((await run(now+360000)).mailboxes,2);
+});
+
 test('production scheduled check is independent of optional generic supplier sync and skips previews and uninitialized shops',async()=>{
   const store=new MemoryStore();
   let calls=0;

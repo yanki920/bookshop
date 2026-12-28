@@ -26,14 +26,33 @@ export class HostedGmailStore {
  constructor(store,key){this.store=store;this.key=Buffer.from(key,'hex');if(this.key.length!==32)throw new GmailError('Invalid mailbox encryption setting.',503);}
  id(name){return 'gmail:'+createHash('sha256').update(name).digest('hex');}
  decode(record){if(!record)return null;try{const bytes=Buffer.from(record.encrypted,'base64'),dec=createDecipheriv('aes-256-gcm',this.key,bytes.subarray(0,12));dec.setAuthTag(bytes.subarray(12,28));return JSON.parse(Buffer.concat([dec.update(bytes.subarray(28)),dec.final()]).toString());}catch{throw new GmailError('Mailbox credentials could not be opened. Check the encryption setting.',503);}}
- async get(name){return this.decode(await this.store.get('meta',this.id(name)));}
- async has(name){return !!await this.store.get('meta',this.id(name));}
+ async get(name){
+  const row=await this.store.get('meta',this.id(name));
+  if(row?.needsReconnect)throw new GmailError('Reconnect this mailbox to Google.',401);
+  return this.decode(row);
+ }
+ async connectionStatus(name){
+  const row=await this.store.get('meta',this.id(name));
+  return row?.needsReconnect?{connected:false,needsReconnect:true}:{connected:!!row};
+ }
+ async has(name){return (await this.connectionStatus(name)).connected;}
+ async markExpired(name,attempt){
+  const id=this.id(name);
+  return this.store.transaction(['meta'],tx=>{
+   const row=tx.get('meta',id);
+   if(!row||row.needsReconnect)return;
+   // A successful fresh grant may have replaced the old one during refresh.
+   const saved=this.decode(row);
+   if(saved.refreshToken===attempt.refreshToken&&saved.accessToken===attempt.accessToken)
+    tx.put('meta',id,{...row,needsReconnect:true});
+  },{meta:[id]});
+ }
  async set(name,value){const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',this.key,iv),bytes=Buffer.concat([cipher.update(JSON.stringify(value)),cipher.final()]),id=this.id(name);await this.store.transaction([],tx=>tx.put('meta',id,{id,encrypted:Buffer.concat([iv,cipher.getAuthTag(),bytes]).toString('base64')}));}
  async take(name){const id=this.id(name);return this.store.transaction(['meta'],tx=>{const record=tx.get('meta',id);if(record)tx.delete('meta',id);return this.decode(record);},{meta:[id]});}
 }
 export function createHostedGmailService({env=process.env,mailboxes=[],store,fetcher=globalThis.fetch,clock=Date.now}={}){
  const accounts=[...new Set(mailboxes.map(address))];const refreshing=new Map();
- async function status(){return {...configStatus(env),accounts:await Promise.all(accounts.map(async email=>({email,connected:await store.has(email)}))),automaticSending:false};}
+ async function status(){return {...configStatus(env),accounts:await Promise.all(accounts.map(async email=>({email,...(store.connectionStatus?await store.connectionStatus(email):{connected:await store.has(email)})}))),automaticSending:false};}
  function ensure(){if(!configStatus(env).configured)throw new GmailError('Google app setup is required before connecting mailboxes.',503);let uri;try{uri=new URL(env.GMAIL_REDIRECT_URI);}catch{throw new GmailError('Invalid Google callback address.',503);}if(uri.protocol!=='https:'&&!(uri.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(uri.hostname)))throw new GmailError('Google callback must use HTTPS or local development.',503);}
  function account(email){const normalized=address(email);if(!accounts.includes(normalized))throw new GmailError('This mailbox is not registered.',403);return normalized;}
  async function json(url,options={}){let r;try{r=await fetcher(url,{...options,redirect:'error',signal:options.signal || AbortSignal.timeout(20000)});}catch{throw new GmailError('Could not reach Google. Check network access.',502);}if(!r.ok){if(r.status===400&&url==='https://oauth2.googleapis.com/token'&&options.body?.get?.('grant_type')==='refresh_token'&&(await r.json().catch(()=>({})))?.error==='invalid_grant')throw new GmailError('Google access expired. Reconnect this mailbox.',401);if(r.status===404&&url.startsWith('https://gmail.googleapis.com/gmail/v1/users/me/messages/'))throw new GmailError('Google message was not found.',404);if(r.status===401)throw new GmailError('Google access expired. Reconnect this mailbox.',401);if(r.status===403)throw new GmailError('Google denied access. Check account permission and Gmail API setup.',403);throw new GmailError('Google request failed. Retry or reconnect the mailbox.',502);}try{return await r.json();}catch{throw new GmailError('Google returned an unreadable response.',502);}}
@@ -41,7 +60,20 @@ export function createHostedGmailService({env=process.env,mailboxes=[],store,fet
  async function authorizationUrl(email){ensure();const mailbox=account(email);const state=randomBytes(32).toString('base64url'),verifier=randomBytes(48).toString('base64url');await store.set('pending:'+state,{email:mailbox,verifier,created:clock()});const u=new URL('https://accounts.google.com/o/oauth2/v2/auth');u.search=new URLSearchParams({client_id:env.GMAIL_CLIENT_ID,redirect_uri:env.GMAIL_REDIRECT_URI,response_type:'code',scope:SCOPES.join(' '),access_type:'offline',prompt:'consent select_account',login_hint:mailbox,state,code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256'});return u.toString();}
  async function completeAuthorization({state,code,error}){ensure();const p=await store.take('pending:'+String(state||''));if(!p||clock()-p.created>600000)throw new GmailError('This connection link expired. Start again.');if(error)throw new GmailError('Google connection was cancelled.');if(typeof code!=='string'||!code)throw new GmailError('Google did not return an authorization code.');const t=await tokenRequest({code,code_verifier:p.verifier,grant_type:'authorization_code',redirect_uri:env.GMAIL_REDIRECT_URI});if(!t.access_token||!t.refresh_token)throw new GmailError('Google did not grant background access. Reconnect and approve the requested permissions.');const granted=new Set(String(t.scope||'').split(' '));if(!SCOPES.every(s=>granted.has(s)))throw new GmailError('Google did not grant both mailbox reading and draft creation.');const profile=await json('https://gmail.googleapis.com/gmail/v1/users/me/profile',{headers:{Authorization:'Bearer '+t.access_token}});if(String(profile.emailAddress).toLowerCase()!==p.email)throw new GmailError('A different Google account was selected. Use the requested mailbox.');await store.set(p.email,{refreshToken:t.refresh_token,accessToken:t.access_token,expires:clock()+Number(t.expires_in||3600)*1000,scopes:[...granted]});return {email:p.email,connected:true};}
  async function access(email){ensure();const mailbox=account(email),t=await store.get(mailbox);if(!t)throw new GmailError('Connect this mailbox first.',409);if(t.accessToken&&t.expires>clock()+60000)return t.accessToken;
- if(!refreshing.has(mailbox)){refreshing.set(mailbox,(async()=>{const next=await tokenRequest({grant_type:'refresh_token',refresh_token:t.refreshToken});if(!next.access_token)throw new GmailError('Reconnect this mailbox to Google.',401);await store.set(mailbox,{...t,accessToken:next.access_token,refreshToken:next.refresh_token||t.refreshToken,expires:clock()+Number(next.expires_in||3600)*1000});return next.access_token;})().finally(()=>refreshing.delete(mailbox)));}return refreshing.get(mailbox);}
+ if(!refreshing.has(mailbox)){
+  refreshing.set(mailbox,(async()=>{
+   let next;
+   try{next=await tokenRequest({grant_type:'refresh_token',refresh_token:t.refreshToken});}
+   catch(err){
+    if(err.status===401)await store.markExpired?.(mailbox,t);
+    throw err;
+   }
+   if(!next.access_token)throw new GmailError('Reconnect this mailbox to Google.',401);
+   await store.set(mailbox,{...t,accessToken:next.access_token,refreshToken:next.refresh_token||t.refreshToken,expires:clock()+Number(next.expires_in||3600)*1000});
+   return next.access_token;
+  })().finally(()=>refreshing.delete(mailbox)));
+ }
+ return refreshing.get(mailbox);}
  async function gmail(email,resource,options={}){const token=await access(email);return json('https://gmail.googleapis.com/gmail/v1/users/me/'+resource,{...options,headers:{Authorization:'Bearer '+token,...(options.headers||{})}});}
  async function rawMessage(email,id,metadataOnly=false){if(typeof id!=='string'||!/^[a-zA-Z0-9_-]+$/.test(id))throw new GmailError('Invalid message identifier.');return gmail(email,'messages/'+id+(metadataOnly?'?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=Message-ID&metadataHeaders=References':'?format=full'));}
  function deliveryParts(m) {
