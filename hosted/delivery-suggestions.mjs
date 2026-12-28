@@ -2,7 +2,7 @@ import {LEHMANNS_DELIVERY_SENDER,parseLehmannsDelivery} from './lehmanns-deliver
 import {codeComparison} from './lehmanns-item-codes.mjs';
 
 const mailbox = 'tiferesjudaica@gmail.com';
-const query = 'newer_than:14d from:'+LEHMANNS_DELIVERY_SENDER+' subject:"has been delivered"';
+const query = 'newer_than:14d from:'+LEHMANNS_DELIVERY_SENDER+' subject:delivered';
 const normalize = value => String(value ?? '').normalize('NFKC').toLowerCase()
   .replace(/[\u0591-\u05bd\u05bf-\u05c2\u05c4\u05c5\u05c7\u200b-\u200f\u202a-\u202e\u2060-\u206f]/gu, '')
   .replace(/["'‘’“”׳״]/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -36,10 +36,20 @@ function reviewReason(supplied, shop, quantity) {
   const parts = [];
   if (supplied !== shop.title) {
     const byVolume = /\bvol(?:ume)?\s+\d+\b/.test(supplied) && /\b\d+\s+vol(?:ume)?s?\b/.test(shop.title);
-    parts.push(byVolume ? 'The email lists one volume of the set on the shop order.' : 'Check the spelling, edition or set.');
+    parts.push(byVolume ? 'The email lists one volume of the set on the shop order.' :
+      !shop.order.erplyCode && !shop.order.isbn ? 'The title differs and the book has no item code. Check the edition and add its item code.' :
+      'Check the spelling, edition or set.');
   }
   if (quantity !== Number(shop.order.quantity)) parts.push('The delivered and ordered quantities differ.');
   return parts.join(' ');
+}
+
+function otherReference(shipment,order) {
+  if (shipment.shopReference && order.reference!==shipment.shopReference && order.groupReference!==shipment.shopReference)
+    return 'The email names a different shop order.';
+  if (order.lehmanns && order.lehmanns.reference!==shipment.reference)
+    return 'This book is linked to another Lehmanns order.';
+  return '';
 }
 
 function unmatchedLine(books, shipment, line, title) {
@@ -48,7 +58,7 @@ function unmatchedLine(books, shipment, line, title) {
   const relevant = exact.length ? exact : books.filter(book => looksSimilar(title,book.title));
   const candidates = relevant.map(book => {
     const {order} = book;
-    const reasons = [reviewReason(title,book,line.quantity)];
+    const reasons = [reviewReason(title,book,line.quantity),otherReference(shipment,order)];
     if (codeComparison(line.codes,order)==='conflict') reasons.push('The item code differs from the code on the order.');
     if (arrived.has(order.status) || Number(order.received) >= Number(order.quantity)) {
       reasons.push('Receipt is already recorded. Its link to this shipment is unconfirmed.');
@@ -92,7 +102,8 @@ export function compareDeliveries(scan, orders) {
           quantity:line.quantity,orderedQuantity:credited.quantity,status:credited.status,confidence:'applied',reason:''});
         continue;
       }
-      const available = books.filter(({order}) => !(Date.parse(order.createdAt) > shipment.receivedAt || Date.parse(order.orderedAt) > shipment.receivedAt));
+      const available = books.filter(({order}) => !otherReference(shipment,order) &&
+        !(Date.parse(order.createdAt) > shipment.receivedAt || Date.parse(order.orderedAt) > shipment.receivedAt));
       const identified=available.filter(book=>codeComparison(line.codes,book.order)==='match');
       const compatible=available.filter(book=>codeComparison(line.codes,book.order)!=='conflict');
       const exact = identified.length?identified:compatible.filter(book => book.title === title);
@@ -108,6 +119,12 @@ export function compareDeliveries(scan, orders) {
         if (!shipment.complete) reason = 'Check the incomplete delivery notice.';
         else if (!exact.length) reason = reviewReason(title,candidate,line.quantity);
         else if (exact.length > 1) reason = identified.length?'The item code appears on several shop orders.':'The title appears on several shop orders.';
+        else if (Date.parse(order.manualStatus?.at)>shipment.receivedAt) reason='A member of staff changed this book after the email arrived.';
+        else if (Date.parse(order.dispatchedAt)>shipment.receivedAt) reason='The recorded dispatch date is later than the delivery email.';
+        else if (Object.keys(order.deliveryReceipts||{}).length) reason='An invoice check already recorded the physical count for this book.';
+        else if ((order.history||[]).some(h=>Date.parse(h.at)>shipment.receivedAt &&
+          (h.text==='Order details updated' || (h.text==='Order item code updated' && !identified.length))))
+          reason='Order details changed after the delivery email. Check the article code and quantity.';
         else if (Number(order.received) > 0 || Number(order.damaged) > 0) reason = 'This order already has received or damaged copies.';
         else if (line.quantity !== Number(order.quantity)) reason = 'The delivered and ordered quantities differ.';
         day.items.push({reference:order.reference,title:order.book,deliveredTitle:line.title,supplierOrder:shipment.reference,
@@ -142,8 +159,8 @@ export function deliverySnapshotFromEvents(scan) {
   const shipments=new Map();
   for (const event of scan.events) {
     if (event.stage!=='delivered') continue;
-    const {reference,tracking,lines,complete,messageId,receivedAt}=event;
-    addDelivery(shipments,{reference,tracking,lines,complete,messageId,receivedAt});
+    const {reference,tracking,lines,complete,messageId,receivedAt,shopReference}=event;
+    addDelivery(shipments,{reference,tracking,lines,complete,messageId,receivedAt,...(shopReference?{shopReference}:{})});
   }
   return {checkedAt:scan.checkedAt,truncated:scan.truncated,deliveries:[...shipments.values()]};
 }

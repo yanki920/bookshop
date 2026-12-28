@@ -20,8 +20,8 @@ case 'order':if(o.status!=='new'||!input.supplier)throw new HostedError('Choose 
 case 'supplier-confirmed':case 'supplier-ready':text=Custom.progress(o,input.action,at);break;
 case 'dispatch':if(o.status!=='ordered')throw new HostedError('Only placed orders can be dispatched.');o.status='dispatched';o.dispatchedAt=at;text='Dispatch confirmation recorded manually';break;
 case 'receive':throw new HostedError('Use the delivery checklist to count goods, or Change status to mark an order arrived manually.');
-case 'notify':if(o.status!=='received'||o.kind!=='Customer')throw new HostedError('Only ready customer orders can be notified.');o.status='notified';text='Sample '+o.channel+' notification recorded — no message sent';break;
+case 'notify':throw new HostedError('Batch simulation is disabled. Use Change status after contacting the customer.');
 case 'collect':if(!['received','notified'].includes(o.status))throw new HostedError('Receive the full order before collection.');if(o.kind==='Customer'&&o.productType!=='plate'&&o.payment!=='Paid')throw new HostedError('Mark the order paid before collection.');o.status='collected';text=o.kind==='Stock'?'Stock shelved':'Customer collected order';break;
 case 'note':if(!String(input.note||'').trim())throw new HostedError('Enter a note.');text=String(input.note).slice(0,4000);break;
 default:throw new HostedError('Unknown order action.');}
-o.version++;o.history.push({at,text,by:input.action==='status'?o.manualStatus.by:o.owner});return o;}
+o.version++;o.history.push({at,text,by:input.action==='status'?o.manualStatus.by:o.owner,...(input.action==='note'?{kind:'note'}:{})});return o;}

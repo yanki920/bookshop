@@ -7,6 +7,38 @@ const statuses = {ordered:'ordered',dispatched:'dispatched',delivered:'received'
 const rank = {new:0,ordered:1,dispatched:2,received:3};
 const claimKey = (ref,title) => 'lehmanns-line:'+createHash('sha256').update(ref+'\n'+title).digest('hex');
 
+// A supplier may rename a book between confirmation and dispatch. Keep
+// the original title claims for replay protection, plus typed code claims.
+// Do not combine different lines from the same message or guess by title
+// when a renamed item lacks a matching book code on the shop order.
+function joinCodeMatches(groups) {
+  const byCode=new Map(), result=[];
+  for (const line of groups) {
+    const keys=Object.entries(line.codes).map(([type,code])=>claimKey(line.reference,type+':'+code));
+    const existing=[...new Set(keys.map(k=>byCode.get(k)).filter(Boolean))];
+    const target=existing[0]||line;
+    if (!existing.length) {
+      result.push(line);
+      line.claims=new Set([line.key]);
+    } else {
+      if (existing.length>1 || line.reason || target.quantity!==line.quantity ||
+          line.events.some(e=>target.titles.has(e.messageId)) || !mergeCodes(target.codes,line.codes)) {
+        for (const match of existing) match.reason='The same item code appears on conflicting supplier lines.';
+      }
+      target.claims.add(line.key);
+      target.codeHistory??=line.codeHistory;
+      target.renamed=true;
+      target.events.push(...line.events);
+      for (const [id,title] of line.titles) target.titles.set(id,title);
+    }
+    for (const key of keys) {
+      byCode.set(key,target);
+      target.claims.add(key);
+    }
+  }
+  return result;
+}
+
 function groupLines(events) {
   const groups=new Map(), incomplete=new Set();
   for (const event of events) {
@@ -23,16 +55,18 @@ function groupLines(events) {
         incomplete.add(event.reference);
         continue;
       }
-      if (!groups.has(key)) groups.set(key,{key,title,reference:event.reference,quantity:line.quantity,codes:{},events:[],reason:''});
+      if (!groups.has(key)) groups.set(key,{key,title,titles:new Map(),reference:event.reference,quantity:line.quantity,codes:{},events:[],reason:''});
       const group=groups.get(key);
       if (!mergeCodes(group.codes,line.codes)) group.reason='The supplier item codes disagree between notices.';
       if (line.codeHistory) group.codeHistory=line.codeHistory;
       if (seen.has(key) || line.quantity!==group.quantity) group.reason='Conflicting quantities or repeated item.';
       seen.add(key);
       group.events.push(event);
+      group.titles.set(event.messageId,title);
     }
   }
-  for (const group of groups.values()) {
+  const combined=joinCodeMatches(groups.values());
+  for (const group of combined) {
     group.events.sort((a,b)=>a.receivedAt-b.receivedAt || rank[statuses[a.stage]]-rank[statuses[b.stage]]);
     const refs=new Set(group.events.map(e=>e.shopReference).filter(Boolean));
     const tracking=new Set(group.events.filter(e=>e.stage!=='ordered').map(e=>e.tracking).filter(Boolean));
@@ -42,13 +76,14 @@ function groupLines(events) {
     if (incomplete.has(group.reference) || refs.size>1 || tracking.size>1) group.reason='Incomplete or conflicting supplier notices.';
     group.shopReference=[...refs][0];
   }
-  return [...groups.values()];
+  return combined;
 }
 
 function sameOrder(order,g) {
-  return order.kind==='Customer' && (order.productType||'book')==='book' &&
+  return !order.deleted && order.kind==='Customer' && (order.productType||'book')==='book' &&
     ['lehmans','lehmanns'].includes(normalized(order.supplier)) &&
-    (!g.shopReference || order.reference===g.shopReference) &&
+    // A customer's PO can cover the whole order or just one individual book.
+    (!g.shopReference || order.reference===g.shopReference || order.groupReference===g.shopReference) &&
     (!order.lehmanns || order.lehmanns.reference===g.reference) &&
     g.events.some(e=>Date.parse(order.createdAt)<=e.receivedAt);
 }
@@ -62,13 +97,13 @@ function matchingPlans(groups,orders,tx) {
     if (spec) sets.set(title,spec);
   }
   function plan(group,parts,candidates) {
-    const claims=parts.map(p=>tx.get('meta',p.key)).filter(Boolean);
+    const claims=parts.flatMap(p=>[...p.claims].map(key=>tx.get('meta',key))).filter(Boolean);
     plans.push({group,parts,claims,candidates:candidates.filter(o=>claims.every(c=>c.orderId===o.id))});
   }
   for (const group of groups) {
     const eligible=orders.filter(o=>sameOrder(o,group));
     const identified=eligible.filter(o=>codeComparison(group.codes,o)==='match');
-    const candidates=identified.length?identified:eligible.filter(o=>codeComparison(group.codes,o)!=='conflict' &&
+    const candidates=identified.length||group.renamed?identified:eligible.filter(o=>codeComparison(group.codes,o)!=='conflict' &&
       (titles.get(o.id)===group.title || transposedTitle(titles.get(o.id),group.title)));
     plan(group,[group],candidates);
   }
@@ -102,12 +137,12 @@ function isProtected(order,event,verifiedCode) {
 }
 
 // Call only for a complete scan. The revision-checked transaction repeats the
-// match against current orders, allocations and durable supplier-line claims.
+// match against current book lines and durable supplier-line claims.
 export async function reconcileLehmanns(store,events) {
   const groups=groupLines(events);
   if (!groups.length) return {applied:[],review:[]};
-  return store.transaction(['orders','allocations','meta'],tx=>{
-    const orders=tx.list('orders'), allocations=tx.list('allocations');
+  return store.transaction(['orders','meta'],tx=>{
+    const orders=tx.list('orders');
     const applied=[],review=[],competing=new Map(),lineOrders=new Map();
     const plans=matchingPlans(groups,orders,tx);
     for (const {parts,candidates} of plans) {
@@ -128,8 +163,8 @@ export async function reconcileLehmanns(store,events) {
         review.push({supplierOrder:group.reference,references:candidates.map(o=>o.reference),reason});
         continue;
       }
-      // A linked invoice owns its reserved copies; finish its checklist.
-      if (allocations.some(a=>a.rows?.some(r=>r.orderId===order.id || r.orderReference===order.reference))) continue;
+      // An unchecked invoice reserves labels, not delivery status. A previous
+      // physical receipt or manual correction is still protected below.
       const verifiedCode=parts.length===1 && codeComparison(group.codes,order)==='match';
       for (const event of group.events) {
         const status=statuses[event.stage];
@@ -137,7 +172,7 @@ export async function reconcileLehmanns(store,events) {
             claims.some(claim=>rank[claim.status]>=rank[status])) continue;
         const at=new Date(event.receivedAt).toISOString();
         const evidence={reference:group.reference,stage:event.stage,at,messageId:event.messageId,
-          tracking:event.tracking||'',title:group.title,quantity:group.quantity};
+          tracking:event.tracking||'',title:parts.length>1?group.title:group.titles.get(event.messageId),quantity:group.quantity};
         if (verifiedCode) {
           evidence.codes={...group.codes};
           if (group.codeHistory) evidence.codeHistory=group.codeHistory;
@@ -156,10 +191,10 @@ export async function reconcileLehmanns(store,events) {
         order.history.push({at,by:'Lehmanns',text:'Supplier email · '+group.reference+' · '+status,
           source:{supplier:'Lehmanns',reference:group.reference,messageId:event.messageId,stage:event.stage}});
         tx.put('orders',order.id,order);
-        for (const part of parts) tx.put('meta',part.key,{id:part.key,orderId:order.id,status});
+        for (const part of parts) for (const key of part.claims) tx.put('meta',key,{id:key,orderId:order.id,status});
         applied.push({reference:order.reference,title:order.book,status,supplierOrder:group.reference,at});
       }
     }
     return {applied,review};
-  },{meta:groups.map(g=>g.key)});
+  },{meta:groups.flatMap(g=>[...g.claims])});
 }

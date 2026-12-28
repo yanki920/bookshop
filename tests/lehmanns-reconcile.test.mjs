@@ -58,7 +58,7 @@ test('quantity, duplicate shop orders including a received copy, competing LB an
     assert.equal(store.revision,before);
   }
 });
-test('respects manual status date, exact explicit TF, and existing invoice allocations',async()=>{
+test('respects manual status date and explicit TF while an unchecked invoice can no longer block a delivery',async()=>{
   const store=await setup([book({status:'ordered',manualStatus:{status:'ordered',at:new Date(first+1500).toISOString()}})]);
   assert.equal((await reconcileLehmanns(store,[event('dispatched')])).applied.length,0);
   assert.equal((await reconcileLehmanns(store,[event('delivered')])).applied.length,1);
@@ -68,5 +68,7 @@ test('respects manual status date, exact explicit TF, and existing invoice alloc
   assert.equal((await withRef.get('orders','b')).status,'received');
   const reserved=await setup();
   await reserved.transaction([],tx=>tx.put('allocations','inv',{invoiceId:'inv',rows:[{orderId:'a',reserved:1}]}));
-  assert.equal((await reconcileLehmanns(reserved,[event('delivered')])).applied.length,0);
+  assert.equal((await reconcileLehmanns(reserved,[event('delivered')])).applied.length,1);
+  assert.equal((await reserved.get('orders','a')).status,'received');
+  assert.deepEqual((await reserved.get('allocations','inv')).rows,[{orderId:'a',reserved:1}]);
 });

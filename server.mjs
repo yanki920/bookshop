@@ -5,6 +5,8 @@ import ShopCatalog from './shop-catalog.js';
 import {extractInvoice} from './invoice-extract.mjs';
 import CustomOrders from './custom-orders.js';
 import {deleteOrder} from './hosted/delete-order.mjs';
+import {deleteLocalRecord} from './hosted/record-delete.mjs';
+import {saveBooks,deleteBookGroup,syncBookContacts} from './hosted/book-groups.mjs';
 import {applyOrderFields,checkErplyCode,fields} from './hosted/orders.mjs';
 import DeliveryModel from './delivery-model.js';
 import DeliveryChain from './delivery-chain.js';
@@ -54,6 +56,24 @@ if(seedSamples&&!invoiceRows().some(o=>o.id==='invoice-label-demo')){saveInvoice
 const orderDocuments=()=>db.prepare('SELECT document FROM orders ORDER BY rowid DESC').all().map(r=>JSON.parse(r.document));
 const all=()=>orderDocuments().filter(o=>!o.deleted);
 const save=o=>db.prepare('INSERT OR REPLACE INTO orders VALUES (?,?)').run(o.id,JSON.stringify(o));
+// Run the same book order operations on the local SQLite shop and Netlify.
+function inBookTransaction(action) {
+  const readers={orders:orderDocuments,allocations:allocationRows,invoices:invoiceRows};
+  const writers={orders:save,allocations:storeAllocations,invoices:saveInvoice,team:saveTeam};
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result=action({
+      list:name=>readers[name](),
+      get:(name,id)=>name==='team'&&id==='workspace'?teamState():undefined,
+      put:(name,id,value)=>writers[name](value)
+    });
+    db.exec('COMMIT');
+    return result;
+  } catch(error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
 function applyInvoiceChain(invoice,allocation,at,worker){const outcome=DeliveryChain.reconcile(invoice,allocation,all(),at,worker);let team=teamState();for(const order of outcome.orders.filter(o=>outcome.changed.includes(o.id))){save(order);team=CustomOrders.syncTask(team,order,at);}saveTeam(team);storeAllocations(outcome.allocation);invoice.linkedOrdersUpdated=outcome.changed.length;invoice.linkedOrderCount=new Set(outcome.allocation.rows.filter(r=>r.orderId).map(r=>r.orderId)).size;saveInvoice(invoice);return outcome.allocation;}
 const now=()=>new Date().toISOString();
 const ago=d=>new Date(Date.now()-d*86400000).toISOString();
@@ -74,7 +94,7 @@ examples.forEach((a,i)=>{const [customer,book,supplier,status,days,channel,payme
 const createdAt=ago(days+1), orderedAt=status==='new'?null:ago(days);
 save({id:randomUUID(),reference:`TF-${1041+i}`,customer,book,supplier,status,channel,payment,quantity,owner,phone:'',email:'',isbn:'',notes:'Sample order — replace with your own workflow.',kind:customer==='Shop stock'?'Stock':'Customer',received:['received','notified','collected'].includes(status)?quantity:0,damaged:0,location:'',createdAt,orderedAt,dispatchedAt:['dispatched','received','notified','collected'].includes(status)?ago(Math.max(0,days-2)):null,receivedAt:['received','notified','collected'].includes(status)?ago(Math.max(0,days-3)):null,version:1,productType:i===5?'bag':'book',...(i===5?{custom:{bagType:'BMX',styleCode:'DEMO-01',inscription:customer,fontNumber:'1'},phone:'+32 000 000000',neededBy:ago(-7).slice(0,10)}:{}),history:[{at:createdAt,text:'Sample order created',by:owner}]});});
 }
-const files={'/':'index.html','/app.js':'app.js','/styles.css':'styles.css','/delivery-model.js':'delivery-model.js','/delivery-chain.js':'delivery-chain.js','/team-model.js':'team-model.js','/team-ui.js':'team-ui.js','/auth-ui.js':'auth-ui.js','/custom-orders.js':'custom-orders.js','/supplier-excel.js':'supplier-excel.js','/custom-ui.js':'custom-ui.js','/invoice-import.js':'invoice-import.js','/invoice-upload.js':'invoice-upload.js','/shop-catalog.js':'shop-catalog.js','/catalog-ui.js':'catalog-ui.js'};
+const files={'/record-delete.js':'record-delete.js','/shop-workspace.js':'shop-workspace.js','/':'index.html','/app.js':'app.js','/styles.css':'styles.css','/delivery-model.js':'delivery-model.js','/delivery-chain.js':'delivery-chain.js','/team-model.js':'team-model.js','/team-ui.js':'team-ui.js','/auth-ui.js':'auth-ui.js','/custom-orders.js':'custom-orders.js','/supplier-excel.js':'supplier-excel.js','/custom-ui.js':'custom-ui.js','/invoice-import.js':'invoice-import.js','/invoice-upload.js':'invoice-upload.js','/shop-catalog.js':'shop-catalog.js','/catalog-ui.js':'catalog-ui.js'};
 function valid(o){
 for(const k of ['customer','book','owner'])if(typeof o[k]!=='string'||!o[k].trim()||o[k].length>500)throw Error(`Please enter ${k}.`);
 if(!Number.isInteger(o.quantity)||o.quantity<1||o.quantity>10000)throw Error('Quantity must be between 1 and 10,000.');
@@ -96,9 +116,10 @@ const token=req.headers.cookie?.match(/(?:^|;\s*)bookshop_session=([a-f0-9]{64})
 const identity=auth.fromToken(token);
 const cookie=(value,age)=>`bookshop_session=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${publicOrigin.startsWith('https:')?'; Secure':''}`;
 if(url.pathname==='/api/auth/status'&&req.method==='GET')return send(200,{user:identity,needsSetup:!auth.hasUsers(),demo:false});
-if(url.pathname==='/api/auth/login'||url.pathname==='/api/auth/setup'||url.pathname==='/api/auth/logout'||url.pathname==='/api/auth/users'){
+if(url.pathname==='/api/auth/delete-record'||url.pathname==='/api/auth/login'||url.pathname==='/api/auth/setup'||url.pathname==='/api/auth/logout'||url.pathname==='/api/auth/users'){
  if(req.method==='GET'&&url.pathname==='/api/auth/users'){if(identity?.role!=='manager')return send(403,{error:'Manager access required.'});return send(200,auth.listUsers());}
  if(req.method!=='POST')return send(405,{error:'Method not allowed.'});let raw='';for await(const part of req){raw+=part;if(raw.length>20000)return send(413,{error:'Request too large.'});}let input;try{input=JSON.parse(raw);}catch{return send(400,{error:'Invalid JSON.'});}
+ if(url.pathname==='/api/auth/delete-record')return send(200,deleteLocalRecord(db,identity,input));
  if(url.pathname==='/api/auth/logout'){auth.logout(token);res.setHeader('Set-Cookie',cookie('',0));return send(200,{signedOut:true});}
  if(url.pathname==='/api/auth/setup'){const peer=req.socket.remoteAddress,host=new URL('http://'+req.headers.host).hostname;if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(peer)||!['localhost','127.0.0.1','[::1]'].includes(host))return send(403,{error:'The owner account must be initialised locally before deployment.'});auth.setup(input);input.id='manager';}
  if(url.pathname==='/api/auth/users'){if(identity?.role!=='manager')return send(403,{error:'Manager access required.'});const user=auth.addUser(input);const workspace=teamState();if(!workspace.workers.some(w=>w.id===user.id))workspace.workers.push({id:user.id,name:user.name,role:user.role});else workspace.workers.find(w=>w.id===user.id).name=user.name;workspace.version++;saveTeam(workspace);return send(201,user);}
@@ -155,12 +176,15 @@ if(url.pathname==='/api/invoices'){
 const invoiceMatch=url.pathname.match(/^\/api\/invoices\/([\w-]+)$/);
 if(invoiceMatch){const existing=invoiceRows().find(o=>o.id===invoiceMatch[1]);if(!existing)return send(404,{error:'Invoice not found.'});const invoice=DeliveryModel.update(existing,input,now());const assigned=DeliveryChain.plan(existing,allocationRows().find(a=>a.invoiceId===invoice.id),all(),allocationRows());db.exec('BEGIN');try{applyInvoiceChain(invoice,assigned,now(),input.worker);db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}return send(200,invoice);}
 if(url.pathname==='/api/orders'){
+if(Object.hasOwn(input,'books'))return send(201,inBookTransaction(tx=>saveBooks(tx,input,null,now(),rememberSupplier)));
 checkErplyCode(input);const o=Object.fromEntries(fields.map(k=>[k,input[k]]));Object.assign(o,CustomOrders.normalize(o),CustomOrders.normalizePayment(o));valid(o);
 const existing=orderDocuments();o.id=randomUUID();o.reference=`TF-${Math.max(1040,...existing.map(x=>Number(x.reference.slice(3))))+1}`;o.status='new';o.createdAt=now();o.orderedAt=null;o.dispatchedAt=null;o.receivedAt=null;o.received=0;o.damaged=0;o.version=1;o.history=[{at:now(),text:'Order created',by:o.owner}];const next=CustomOrders.syncTask(teamState(),o,now());db.exec('BEGIN');try{save(o);saveTeam(next);rememberSupplier(o.supplier,o.productType||'book');db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}return send(201,o);
 }
 const match=url.pathname.match(/^\/api\/orders\/([\w-]+)$/);if(!match)return send(404,{error:'Not found.'});
 const row=db.prepare('SELECT document FROM orders WHERE id=?').get(match[1]);if(!row)return send(404,{error:'Order not found.'});
 const o=JSON.parse(row.document);
+if(input.action==='add-books')return send(200,inBookTransaction(tx=>saveBooks(tx,input,o.id,now(),rememberSupplier)));
+if(input.action==='delete-group')return send(200,inBookTransaction(tx=>deleteBookGroup(tx,input,o.id,now())));
 if(input.action==='delete'){
   db.exec('BEGIN IMMEDIATE');
   try{
@@ -191,11 +215,21 @@ const received=Number(input.received),damaged=Number(input.damaged);
 if(!Number.isInteger(received)||!Number.isInteger(damaged)||received<o.received||damaged<0||received+damaged>o.quantity)throw Error('Enter total good items and unresolved damaged items; their sum must not exceed quantity ordered.');
 o.received=received;o.damaged=damaged;o.location=String(input.location||'').slice(0,500);o.status=received===o.quantity?'received':'partial';if(received&&!o.receivedAt)o.receivedAt=now();note=`Delivery checked: ${received} good, ${damaged} damaged, ${o.quantity-received-damaged} outstanding`;
 }
-else if(input.action==='notify'){if(o.status!=='received'||o.kind==='Stock')throw Error('Only complete customer orders can be notified.');o.status='notified';note=`Sample ${o.channel} notification recorded — no message sent`;}
+else if(input.action==='notify')throw Error('Batch simulation is disabled. Use Change status after contacting the customer.');
 else if(input.action==='collect'){if(!['received','notified'].includes(o.status))throw Error('Receive the full order before collection.');if(o.kind==='Customer'&&o.productType!=='plate'&&o.payment!=='Paid')throw Error('Mark the order paid before collection.');o.status='collected';note=o.kind==='Stock'?'Stock shelved':'Customer collected order';}
 else if(input.action==='note'){if(!String(input.note||'').trim())throw Error('Enter a note.');note=String(input.note).slice(0,4000);}
 else throw Error('Unknown action.');
-o.version++;o.history.push({at:now(),text:note,by:input.action==='status'?o.manualStatus.by:o.owner});const next=CustomOrders.syncTask(teamState(),o,now());db.exec('BEGIN');try{save(o);saveTeam(next);rememberSupplier(o.supplier,o.productType||'book');db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}return send(200,o);
+const previous=JSON.parse(row.document),at=now();
+o.version++;
+o.history.push({at,text:note,by:input.action==='status'?o.manualStatus.by:o.owner,...(input.action==='note'?{kind:'note'}:{})});
+const next=CustomOrders.syncTask(teamState(),o,at);
+inBookTransaction(tx=>{
+  if(input.action==='edit')syncBookContacts(tx,previous,o,at);
+  save(o);
+  saveTeam(next);
+  if(o.supplier!==previous.supplier || o.productType!==previous.productType)rememberSupplier(o.supplier,o.productType||'book');
+});
+return send(200,o);
 }
 if(req.method!=='GET'||!files[url.pathname]){res.writeHead(404);return res.end('Not found');}
 const name=files[url.pathname];res.writeHead(200,{'Content-Type':name.endsWith('.css')?'text/css':name.endsWith('.js')?'text/javascript':'text/html','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});res.end(readFileSync(path.join(root,name)));

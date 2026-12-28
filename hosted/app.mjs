@@ -13,6 +13,8 @@ import Catalog from '../shop-catalog.js';
 import {SupabaseStore,HostedError} from './store.mjs';
 import {hash,cookies,cookie,shopToken,hasShopAccess,checkShopPassword,makeProfile,publicProfile,identity,login,guardAttempts,failedAttempt,withPin} from './auth.mjs';
 import {deleteOrder} from './delete-order.mjs';
+import {deleteRecord,detachDeletedChatFiles} from './record-delete.mjs';
+import {saveBooks,deleteBookGroup,syncBookContacts} from './book-groups.mjs';
 import {newOrder,updateOrder} from './orders.mjs';
 import {startUpload,finishUpload,canRead,validateFileReferences} from './files.mjs';
 const now=()=>new Date().toISOString();
@@ -45,10 +47,22 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  if(path==='/api/auth/people'&&request.method==='GET')return json((await store.list('profiles')).map(p=>({id:p.id,name:p.name,pinEnabled:!!p.pinHash})));
  const pinRoute=path.match(/^\/api\/auth\/users\/([a-z0-9_-]+)\/pin$/);if(pinRoute&&request.method==='POST'){if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);const input=await request.json(),existing=need(await store.get('profiles',pinRoute[1])),updated=await withPin(existing,input.pin);await store.transaction(['profiles','sessions'],tx=>{const current=need(tx.get('profiles',existing.id));tx.put('profiles',existing.id,{...current,pinSalt:updated.pinSalt,pinHash:updated.pinHash});for(const session of tx.list('sessions'))if(session.userId===existing.id)tx.delete('sessions',session.id);});return json(publicProfile(updated));}
  if(path==='/api/auth/status')return json({user:actor,needsSetup:false,demo:false,storage:'supabase'});
+ if(path==='/api/auth/delete-record'&&request.method==='POST')return json(await deleteRecord(store,actor,await request.json()));
  if(path==='/api/auth/login'&&request.method==='POST'){const result=await login(request,await request.json(),store);return json({user:result.user,demo:false},200,{'Set-Cookie':cookie('bookshop_session',result.token,28800,request)});}
  if(path==='/api/auth/logout'&&request.method==='POST'){const token=cookies(request).bookshop_session;if(token)await store.transaction([],tx=>tx.delete('sessions',hash(token)));return json({signedOut:true},200,{'Set-Cookie':cookie('bookshop_session','',0,request)});}
  if(path==='/api/auth/users'){if(actor?.role!=='manager')throw new HostedError('Manager access required.',403);if(request.method==='GET')return json((await store.list('profiles')).map(publicProfile));const input=await request.json();if(!input.id&&input.pin!==undefined)input.id='worker-'+randomUUID().slice(0,8);let profile=await makeProfile(input.pin!==undefined?{...input,password:randomBytes(24).toString('hex')}:input);if(input.pin!==undefined)profile=await withPin(profile,input.pin);await store.transaction(['profiles','team'],tx=>{if(tx.get('profiles',profile.id))throw new HostedError('That username already exists.',409);tx.put('profiles',profile.id,profile);const state=tx.get('team','workspace');state.workers.push({id:profile.id,name:profile.name,role:profile.role});state.version++;tx.put('team','workspace',state);});return json(publicProfile(profile),201);}
- if(path==='/api/state'&&request.method==='GET'){const after=Number(url.searchParams.get('since')??-1);if(!Number.isSafeInteger(after)||after< -1)throw new HostedError('Invalid update cursor.');const changes=await store.changes(after);return json({...changes,orders:changes.orders.filter(o=>!o.deleted),deletedOrderIds:after<0?[]:changes.orders.filter(o=>o.deleted).map(o=>o.id)});}
+ if(path==='/api/state'&&request.method==='GET'){
+   const after=Number(url.searchParams.get('since')??-1);
+   if(!Number.isSafeInteger(after)||after< -1)throw new HostedError('Invalid update cursor.');
+   const changes=await store.changes(after);
+   // Deleted suppliers have no row in a delta. Replace the small directory
+   // after a revision change, leaving unchanged polls and order deltas lean.
+   const suppliersComplete=after<0||changes.revision!==after;
+   return json({...changes,suppliersComplete,
+     suppliers:after>=0&&suppliersComplete?await store.list('suppliers'):changes.suppliers,
+     orders:changes.orders.filter(o=>!o.deleted),
+     deletedOrderIds:after<0?[]:changes.orders.filter(o=>o.deleted).map(o=>o.id)});
+ }
  if(path==='/api/textmagic/send' && request.method==='POST'){
    if(actor?.role!=='manager')throw new HostedError('Sign in as shop manager to send SMS.',403);
    const username=env.TEXTMAGIC_USERNAME?.trim(), key=env.TEXTMAGIC_API_KEY?.trim();
@@ -127,7 +141,7 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  if(path==='/api/gmail/invoice-attachment'&&request.method==='GET')return json(await gmail.invoiceAttachment(url.searchParams.get('email'),url.searchParams.get('id'),url.searchParams.get('part')));
  if(path==='/api/gmail/drafts'&&request.method==='POST'){const input=await request.json();return json(await gmail.createReplyDraft(input.email,{messageId:input.messageId,body:input.body}),201);}throw new HostedError('Not found.',404);
  }catch(error){if(error instanceof GmailError)throw new HostedError(error.message,error.status);throw error;}}
- if(path==='/api/team'){if(!actor)throw new HostedError('Sign in to Tasks & Chat.',401);if(request.method==='GET')return json(Team.forActor(await store.get('team','workspace'),actor.id));const input=await request.json();input.actor=actor.id;const allowedFiles=await validateFileReferences(input,'team',input.channel,actor,store);return json(await store.transaction(['team'],tx=>{const result=Team.apply(tx.get('team','workspace'),input,{id:randomUUID(),at:now(),allowedFiles});tx.put('team','workspace',result.state);return {workspace:Team.forActor(result.state,actor.id),createdId:result.createdId};}));}
+ if(path==='/api/team'){if(!actor)throw new HostedError('Sign in to Tasks & Chat.',401);if(request.method==='GET')return json(Team.forActor(await store.get('team','workspace'),actor.id));const input=await request.json();input.actor=actor.id;const allowedFiles=await validateFileReferences(input,'team',input.channel,actor,store);return json(await store.transaction(['team'],tx=>{const before=tx.get('team','workspace'),result=Team.apply(before,input,{id:randomUUID(),at:now(),allowedFiles});if(['task.delete','chat.delete'].includes(input.action))detachDeletedChatFiles(tx,before,result.state);tx.put('team','workspace',result.state);return {workspace:Team.forActor(result.state,actor.id),createdId:result.createdId};}));}
  if(path==='/api/export'&&request.method==='GET'){const snap=await store.snapshot(['orders','invoices','allocations','suppliers']);return json({exportedAt:now(),orders:snap.rows.filter(r=>r.collection==='orders'&&!r.document.deleted).map(r=>r.document),invoices:snap.rows.filter(r=>r.collection==='invoices').map(r=>r.document),invoiceAllocations:snap.rows.filter(r=>r.collection==='allocations').map(r=>r.document),suppliers:snap.rows.filter(r=>r.collection==='suppliers').map(r=>r.document),attachmentNotice:'File references are included. Use the complete backup tool to preserve file contents.'},200,{'Content-Disposition':'attachment; filename="bookshop-orders.json"'});}
  if(request.method==='GET'){
  if(path==='/api/orders')return json((await store.list('orders')).filter(o=>!o.deleted));
@@ -139,8 +153,15 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  const raw=await request.text();if(Buffer.byteLength(raw)>700000)throw new HostedError('Use the secure file upload before saving this record.',413);let input;try{input=JSON.parse(raw);}catch{throw new HostedError('Invalid JSON.');}
  if(path==='/api/suppliers')return json(await store.transaction(['suppliers'],tx=>{const result=Catalog.addSupplier(tx.list('suppliers'),input,randomUUID());tx.put('suppliers',result.supplier.id,result.supplier);return {supplier:result.supplier,created:result.created};}));
  if(path==='/api/invoice-import')throw new HostedError('Read the invoice on this computer or tablet before creating its checklist.',503);
+ if(path==='/api/orders' && Object.hasOwn(input,'books'))
+   return json(await store.transaction(['orders','suppliers'],tx=>saveBooks(tx,input,null,now(),name=>remember(tx,name))),201);
  if(path==='/api/orders')return json(await store.transaction(['orders','team','suppliers'],tx=>{const order=newOrder(input,tx.list('orders'),randomUUID(),now());tx.put('orders',order.id,order);syncOrderTask(tx,order);remember(tx,order.supplier,order.productType);return order;}),201);
- const orderMatch=path.match(/^\/api\/orders\/([\w-]+)$/);if(orderMatch && input.action==='delete'){
+ const orderMatch=path.match(/^\/api\/orders\/([\w-]+)$/);
+ if(orderMatch && input.action==='add-books')
+   return json(await store.transaction(['orders','suppliers'],tx=>saveBooks(tx,input,orderMatch[1],now(),name=>remember(tx,name))));
+ if(orderMatch && input.action==='delete-group')
+   return json(await store.transaction(['orders','allocations','invoices','team'],tx=>deleteBookGroup(tx,input,orderMatch[1],now())));
+ if(orderMatch && input.action==='delete'){
    const id=orderMatch[1];
    return json(await store.transaction(['orders','allocations','invoices','team'],tx=>{
      const changes=deleteOrder(need(tx.get('orders',id),'Order not found.'),input.version,tx.list('allocations'),tx.list('invoices'),tx.get('team','workspace'),now());
@@ -153,10 +174,20 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
      return {deleted:true,id};
    },{orders:[id],team:['workspace']}));
  }
- if(orderMatch)return json(await store.transaction(['orders','team','suppliers'],tx=>{const existing=need(tx.get('orders',orderMatch[1]));if(existing.deleted)throw new HostedError('Order not found.',404);const order=updateOrder(existing,input,now());tx.put('orders',order.id,order);syncOrderTask(tx,order);remember(tx,order.supplier,order.productType);return order;},{orders:[orderMatch[1]]}));
+ if(orderMatch)return json(await store.transaction(['orders','team','suppliers'],tx=>{
+   const existing=need(tx.get('orders',orderMatch[1]));
+   if(existing.deleted)throw new HostedError('Order not found.',404);
+   const at=now(),order=updateOrder(existing,input,at);
+   if(input.action==='edit')syncBookContacts(tx,existing,order,at);
+   tx.put('orders',order.id,order);
+   syncOrderTask(tx,order);
+   if(order.supplier!==existing.supplier || order.productType!==existing.productType)
+     remember(tx,order.supplier,order.productType);
+   return order;
+ },input.action==='edit'?{}:{orders:[orderMatch[1]]}));
  const allowedFiles=await validateFileReferences(input,'shop',null,actor,store);
  const allocMatch=path.match(/^\/api\/invoice-allocations\/([\w-]+)$/),invoiceMatch=path.match(/^\/api\/invoices\/([\w-]+)$/);
- if(path==='/api/invoices'||invoiceMatch||allocMatch)return json(await store.transaction(['orders','invoices','allocations','team','suppliers'],tx=>{if(allocMatch){const invoice=need(tx.get('invoices',allocMatch[1])),existing=tx.get('allocations',invoice.id)||{invoiceId:invoice.id,version:0,rows:[]};let result=Delivery.saveAllocations(invoice,existing,input);result=Chain.plan(invoice,result,tx.list('orders'),tx.list('allocations'));return receiveChain(tx,invoice,result,input.worker||'Delivery desk');}let invoice,assigned;if(path==='/api/invoices'){invoice=Delivery.create(input,{id:randomUUID(),at:now(),allowedFiles});if(tx.list('invoices').some(i=>i.supplier.toLowerCase()===invoice.supplier.toLowerCase()&&i.number.toLowerCase()===invoice.number.toLowerCase()))throw new HostedError('This supplier invoice is already registered.',409);assigned=Chain.plan(invoice,null,tx.list('orders'),tx.list('allocations'));}else{const existing=need(tx.get('invoices',invoiceMatch[1]));assigned=Chain.plan(existing,tx.get('allocations',existing.id),tx.list('orders'),tx.list('allocations'));invoice=Delivery.update(existing,input,now(),allowedFiles);}receiveChain(tx,invoice,assigned,input.worker||'Delivery desk');remember(tx,invoice.supplier);return invoice;}));
+ if(path==='/api/invoices'||invoiceMatch||allocMatch)return json(await store.transaction(['orders','invoices','allocations','team','suppliers'],tx=>{if(allocMatch){const invoice=need(tx.get('invoices',allocMatch[1])),existing=tx.get('allocations',invoice.id)||{invoiceId:invoice.id,version:0,rows:[]};let result=Delivery.saveAllocations(invoice,existing,input);result=Chain.plan(invoice,result,tx.list('orders'),tx.list('allocations'));return receiveChain(tx,invoice,result,input.worker||'Delivery desk');}let invoice,assigned;if(path==='/api/invoices'){invoice=Delivery.create(input,{id:randomUUID(),at:now(),allowedFiles});if(tx.list('invoices').some(i=>i.supplier.toLowerCase()===invoice.supplier.toLowerCase()&&i.number.toLowerCase()===invoice.number.toLowerCase()))throw new HostedError('This supplier invoice is already registered.',409);assigned=Chain.plan(invoice,null,tx.list('orders'),tx.list('allocations'));}else{const existing=need(tx.get('invoices',invoiceMatch[1]));assigned=Chain.plan(existing,tx.get('allocations',existing.id),tx.list('orders'),tx.list('allocations'));invoice=Delivery.update(existing,input,now(),allowedFiles);}receiveChain(tx,invoice,assigned,input.worker||'Delivery desk');if(path==='/api/invoices')remember(tx,invoice.supplier);return invoice;}));
  throw new HostedError('Not found.',404);
  }catch(err){return json({error:err instanceof HostedError?err.message:err.message?.includes('Another')?err.message:'Could not save this change. '+(err.message||'Please try again.')},err.status||(/Another|changed|Refresh/.test(err.message||'')?409:400));}};
 }

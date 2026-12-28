@@ -90,7 +90,8 @@ const notices = [
   ['ordered', /^Order #(LB\d+) confirmed$/i, /\bThank you for your order\b/i],
   ['dispatched', /^A shipment from order #(LB\d+) is on the way$/i, /\b(?:Your order is|Some items in your order are) on the way\b/i],
   ['dispatched', /^A shipment from order #(LB\d+) is out for delivery$/i, /\b(?:Your order is|Some items in your order are) out for delivery\b/i],
-  ['delivered', /^A shipment from order #(LB\d+) has been delivered$/i, /\b(?:Your order has|Some items in your order have) been delivered\b/i],
+  ['delivered', /^A shipment from order #(LB\d+) (?:has been|was) delivered(?: today)?[.!]?$/i,
+    /\b(?:Your order (?:has been|was)|Some items in your order (?:have been|were)) delivered\b/i],
 ];
 
 export function parseLehmannsEvent({subject, from, text = '', html = ''}) {
@@ -129,6 +130,6 @@ export function parseLehmannsEvent({subject, from, text = '', html = ''}) {
 export function parseLehmannsDelivery(message) {
   const event = parseLehmannsEvent(message);
   if (event?.stage !== 'delivered') return null;
-  const {reference, tracking, lines, complete} = event;
-  return {reference, tracking, lines, complete};
+  const {reference, tracking, lines, complete, shopReference} = event;
+  return {reference, tracking, lines, complete, ...(shopReference ? {shopReference} : {})};
 }
