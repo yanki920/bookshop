@@ -23,6 +23,15 @@ test('Door plate order vs question, correction and multiple TF refs',()=>{
   for(const change of [{text:text+'?'},{text:text+' TF-1235'},{subject:'Re: old'},{direction:'received'}])
     assert.equal(parse({...plate,text,...change}),null);
 });
+test('The shop email template requests a readiness update while placing the order',()=>{
+  for(const [item,note] of [[plate,'Please let us know when it can be picked up.'],
+    [bag,'Please confirm the order and let us know when it is ready to ship.'],
+    [stamp,'Please send a proof for approval before making the stamp.']]){
+    const text='Hello,\n\nPlease make the following order:\nTF-1212\nStyle: B4\nQuantity: 1\n\n'+note;
+    assert.equal(parse({...item,direction:'sent',text}).stage,'sent');
+    assert.equal(parse({...item,direction:'sent',text:'When will TF-1212 be ready?'}),null);
+  }
+});
 test('A Mefoar estimate or price is not a ready notification or dispatch',()=>{
   for(const text of ['We will have it ready in the next few days.','When it is ready to be shipped we will contact you.',
     'No order received','Order confirmed?','Total price is €40','Almost ready for shipping'])

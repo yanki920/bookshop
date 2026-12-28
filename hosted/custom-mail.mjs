@@ -18,7 +18,10 @@ function currentText(value) {
 function orderSent(type,body,subject,ref){
   if(!body||/^(?:re|fw|fwd|aw):/i.test(subject))return false;
   const text=body.replace(/\s+/g,' ');
-  if(/\?|(?:\b(?:price|quote|quotation|cancel|correct|when|design only|please advise|hoeveel|prijs|offerte|any stamps ready)\b)/i.test(text))return false;
+  if(/\?|(?:\b(?:price|quote|quotation|cancel|correct|design only|please advise|hoeveel|prijs|offerte|any stamps ready)\b)/i.test(text))return false;
+  // Tiferes asks to hear *when* the bag or plate is ready in its order email.
+  if(ref&&/\bplease make the following order:\s*TF-\d{4,12}\b/i.test(text))return true;
+  if(/\bwhen\b/i.test(text))return false;
   if(ref&&/\b(?:please (?:make|place)|order details|please produce|we would like to order)\b/i.test(text))return true;
   if(type==='stamp')return /\b\d{4}\s+\d{1,3}[-/]\d{1,3}\s+[\p{L}]/u.test(text);
   if(type==='bag')return /\b(?:bmx|txl|tbxl)\s+[a-z0-9-]{3,16}\b\s+.{2,}/i.test(text);
