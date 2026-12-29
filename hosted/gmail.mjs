@@ -95,11 +95,30 @@ export function createHostedGmailService({env=process.env,mailboxes=[],store,fet
   const token=await access(email);
   const read=resource=>json('https://gmail.googleapis.com/gmail/v1/users/me/messages'+resource,{headers:{Authorization:'Bearer '+token},signal});
   return {
-   async list(query,pageToken){
-    const params=new URLSearchParams({q:query,maxResults:'500',fields:'messages/id,nextPageToken'});
-    if(pageToken)params.set('pageToken',pageToken);
-    const page=await read('?'+params);
-    return {ids:(page.messages||[]).map(row=>row.id),nextPageToken:page.nextPageToken||null};
+   async list(query,pageToken,{standardPage=false}={}){
+    const requestPage=async limit=>{
+     const params=new URLSearchParams({q:query,maxResults:String(limit)});
+     // The supplier inbox uses the standard list response. Keep the result
+     // estimate even when Gmail omits both messages and the next page token.
+     if(!standardPage)params.set('fields','messages/id,nextPageToken');
+     if(pageToken)params.set('pageToken',pageToken);
+     const page=await read('?'+params);
+     if(!page||typeof page!=='object'||Array.isArray(page)||page.error||
+        (page.nextPageToken!=null&&typeof page.nextPageToken!=='string')||
+        (page.messages!==undefined&&(!Array.isArray(page.messages)||
+          page.messages.some(row=>typeof row?.id!=='string'||!/^[a-zA-Z0-9_-]+$/.test(row.id))))||
+        (standardPage&&!page.messages?.length&&!page.nextPageToken&&
+          (page.resultSizeEstimate??(Array.isArray(page.messages)?0:null))!==0))
+       throw new GmailError('Google returned an invalid message list.',502);
+     return {ids:(page.messages||[]).map(row=>row.id),nextPageToken:page.nextPageToken||null};
+    };
+    try{return await requestPage(500);}
+    catch(error){
+     // Retry once with the exact page size used by the manual inbox search.
+     // Never count an unreadable page, failed grant or timeout as zero mail.
+     if(!standardPage||signal?.aborted||error.status!==502)throw error;
+     return requestPage(5);
+    }
    },
    async message(id){
     if(!/^[a-zA-Z0-9_-]+$/.test(id))throw new GmailError('Invalid message identifier.');

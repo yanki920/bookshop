@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {MemoryStore} from './helpers/hosted-store.mjs';
 import {createHostedGmailService,gmailEncryptionKey,HostedGmailStore} from '../hosted/gmail.mjs';
 import {verifiedCustomMessage,scanCustomMailbox,syncCustomMail,customMailStatusId} from '../hosted/custom-mail-scan.mjs';
+import {supplierFollowups} from '../hosted/custom-queue.mjs';
 import {createCustomSupplierCheck} from '../netlify/shop-functions/custom-supplier-check.mjs';
 
 const env={
@@ -225,6 +226,125 @@ test('production scheduled check is independent of optional generic supplier syn
   await save({errors:1});
   await check({CONTEXT:'production'});
   assert.equal(calls,3);
+});
+
+test('standard supplier search retries one unreadable page at inbox size with the same query and cursor',async()=>{
+  const calls=[];
+  let reply;
+  const gmail=createHostedGmailService({env,mailboxes:[mailbox],clock:()=>now,
+    store:new Map([[mailbox,{accessToken:'fixture',expires:now+3600000}]]),
+    fetcher:async url=>{
+      calls.push(Object.fromEntries(new URL(url).searchParams));
+      return reply();
+    }});
+  const source=await gmail.openStatusMailbox(mailbox);
+  const search=()=>source.list('fixture query','cursor',{standardPage:true});
+  reply=()=>calls.length===1?new Response(''):Response.json({resultSizeEstimate:0});
+  assert.deepEqual(await search(),{ids:[],nextPageToken:null});
+  assert.deepEqual(calls,['500','5'].map(maxResults=>({q:'fixture query',pageToken:'cursor',maxResults})));
+  for(const invalid of [null,{},{messages:[{}]},{resultSizeEstimate:2},{messages:[],resultSizeEstimate:2},{error:'fixture'}]){
+    calls.length=0;
+    reply=()=>Response.json(invalid);
+    await assert.rejects(search,{status:502});
+    assert.deepEqual(calls.map(c=>c.maxResults),['500','5']);
+  }
+  for(const status of [401,403]){
+    calls.length=0;
+    reply=()=>new Response('',{status});
+    await assert.rejects(search,{status});
+    assert.equal(calls.length,1);
+  }
+});
+
+test('four-mailbox schedule verifies all readers before processing orders or reminders on a later interval',async t=>{
+  const log=t.mock.method(console,'info',()=>{});
+  const store=new MemoryStore(),cache=new HostedGmailStore(store,gmailEncryptionKey(env));
+  const accounts=['info','yossi','books','tiferesjudaica'].map(name=>name+'@example.invalid');
+  const credentials=i=>({accessToken:'fixture-token-'+i,expires:now+3600000});
+  for(const [i,email] of accounts.entries())await cache.set(email,credentials(i));
+  const order={id:'fixture-order',reference:'TF-9856',productType:'stamp',supplier:'Fego',kind:'Customer',
+    status:'new',version:1,received:0,history:[],createdAt:new Date(now-100000).toISOString()};
+  const queue={id:'custom-followups-v1',rows:[{id:'old-task',at:new Date(now-60000).toISOString()}],dismissed:[]};
+  const review=[{reason:'Previous review'}],lastSuccessAt=new Date(now-60000).toISOString();
+  await store.transaction([],tx=>{
+    tx.put('meta','initialized',{id:'initialized'});
+    tx.put('meta',customMailStatusId,{id:customMailStatusId,lastSuccessAt,review});
+    tx.put('orders',order.id,order);
+    tx.put('meta',queue.id,queue);
+  });
+  const calls=[],ids=['linked-pickup','loose-pickup'];
+  let stamp=now,unavailable=true;
+  const check=createCustomSupplierCheck({
+    env:{...env,CONTEXT:'production',GMAIL_MAILBOXES:accounts.join(',')},makeStore:()=>store,now:()=>stamp,
+    makeGmail:options=>createHostedGmailService({...options,clock:()=>stamp}),
+    fetcher:async(url,options)=>{
+      const u=new URL(url),i=accounts.findIndex((_,n)=>options.headers.Authorization==='Bearer '+credentials(n).accessToken);
+      const limit=u.searchParams.get('maxResults');
+      calls.push({i,limit,method:options.method||'GET',path:u.pathname,fields:u.searchParams.get('fields')});
+      if(u.pathname.endsWith('/messages')){
+        if(i===2&&unavailable)return new Response('private upstream error',{status:503});
+        return Response.json(i===0?{messages:ids.map(id=>({id}))}:{resultSizeEstimate:0});
+      }
+      const id=u.pathname.split('/').at(-1);
+      return Response.json({id,threadId:'thread-'+id,internalDate:String(now-1000),labelIds:['INBOX'],
+        payload:{mimeType:'text/plain',headers:[
+          {name:'From',value:fego},{name:'To',value:accounts[0]},
+          {name:'Subject',value:id===ids[0]?order.reference:'Private subject'},
+          {name:'Authentication-Results',value:tenantAuth}
+        ],body:{data:Buffer.from('Uw stempel ligt klaar voor afhaling.').toString('base64url')}}});
+    }
+  });
+  const run=async(minutes,status=204)=>{
+    stamp=now+minutes*60000;
+    assert.equal((await check()).status,status);
+    return store.get('meta',customMailStatusId);
+  };
+  const unchanged=async state=>{
+    assert.equal(state.readOnly,true);
+    assert.equal(state.updated,0);
+    assert.equal(state.lastSuccessAt,lastSuccessAt);
+    assert.deepEqual(state.review,review);
+    assert.deepEqual(await store.get('orders',order.id),order);
+    assert.deepEqual(await store.get('meta',queue.id),queue);
+  };
+  const failed=await run(0,502);
+  await unchanged(failed);
+  assert.equal(failed.verifiedAt,null);
+  assert.equal(failed.errors,1);
+  assert.deepEqual(failed.checks[2],{account:'books',stage:'search',status:502});
+  assert.deepEqual(calls.filter(c=>c.i===2).map(c=>c.limit),['500','5']);
+  await cache.markExpired(accounts[2],credentials(2));
+  const paused=await run(3);
+  await unchanged(paused);
+  assert.equal(paused.paused,1);
+  assert.equal(paused.mailboxes,3);
+  assert.equal(paused.verifiedAt,null);
+  unavailable=false;
+  await cache.set(accounts[2],credentials(2));
+  const verified=await run(6);
+  await unchanged(verified);
+  assert.equal(verified.verifiedAt,new Date(stamp).toISOString());
+  assert.equal(verified.events,2);
+  assert.equal(verified.errors,0);
+  assert.deepEqual(verified.checks,accounts.map((email,i)=>({account:email.split('@')[0],stage:'ok',listed:i===0?2:0})));
+  assert.deepEqual((await supplierFollowups(store,{role:'manager'})).checks,verified.checks);
+  assert.deepEqual((await supplierFollowups(store,{role:'staff'})).checks,[]);
+  const diagnostics=JSON.stringify([failed,paused,verified,log.mock.calls.map(c=>c.arguments)]);
+  for(const secret of [...accounts,...ids,order.reference,'Private subject','private upstream error','fixture-token-',fego])
+    assert.ok(!diagnostics.includes(secret));
+  const count=calls.length;
+  assert.deepEqual(await run(18),verified);
+  assert.equal(calls.length,count);
+  const resumed=await run(21);
+  assert.equal(resumed.readOnly,false);
+  assert.equal(resumed.lastSuccessAt,new Date(stamp).toISOString());
+  assert.equal(resumed.verifiedAt,verified.verifiedAt);
+  assert.equal(resumed.updated,1);
+  assert.ok((await store.get('orders',order.id)).supplierReadyAt);
+  assert.deepEqual((await store.get('meta',queue.id)).rows.map(r=>r.messageId||r.id),['old-task',ids[1]]);
+  assert.equal(calls.length,count+4);
+  assert.equal(calls.filter(c=>!c.limit).length,2);
+  assert.ok(calls.every(c=>c.i>=0&&c.method==='GET'&&!c.fields&&/^\/gmail\/v1\/users\/me\/messages(?:\/[\w-]+)?$/.test(c.path)));
 });
 
 test('complete scan separates a matched stamp workflow from an unlinked pickup, including replayed approval messages',async()=>{

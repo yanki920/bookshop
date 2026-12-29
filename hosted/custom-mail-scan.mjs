@@ -84,21 +84,24 @@ function supplierQuery({after,before}){
 // Freeze the search window while paginating. A busy mailbox cannot crowd
 // earlier customer orders out of the scan. Keep parsed signals, not bodies.
 export async function scanCustomMailbox({gmail,mailbox,shopAddresses,previous,now=Date.now(),
-  signal=AbortSignal.timeout(16000),bodyLimit=32,parse=parseCustomMail}){
+  signal=AbortSignal.timeout(16000),bodyLimit=32,parse=parseCustomMail,onStage=()=>{}}){
   if(previous?.scanVersion!==scanVersion)previous=null;
+  onStage('connect');
   const source=await gmail.openStatusMailbox(mailbox,signal);
   const before=Math.floor(now/1000)+1;
   const fresh=()=>({after:before-windowSeconds,before,listedIds:[],nextPageToken:null,complete:false});
   let sweep=previous?.sweep?.before>before-windowSeconds?{...previous.sweep}:fresh();
   if(!sweep.complete){
+    onStage('search');
+    const list=()=>source.list(supplierQuery(sweep),sweep.nextPageToken,{standardPage:true});
     let page;
-    try{page=await source.list(supplierQuery(sweep),sweep.nextPageToken);}
+    try{page=await list();}
     catch(error){
       // A token may expire between scheduled runs. Restart the listing,
       // keeping successfully parsed IDs, never advancing from a partial page.
       if(!sweep.nextPageToken||![400,404,502].includes(error.status))throw error;
       sweep=fresh();
-      page=await source.list(supplierQuery(sweep));
+      page=await list();
     }
     sweep.listedIds=[...new Set([...sweep.listedIds,...page.ids])];
     sweep.nextPageToken=page.nextPageToken;
@@ -115,6 +118,7 @@ export async function scanCustomMailbox({gmail,mailbox,shopAddresses,previous,no
   const batch=pending.slice(0,bodyLimit);
   let failed=false,failureStatus=0;
   for(let i=0;i<batch.length&&!signal.aborted;i+=4){
+    onStage('read');
     const ids=batch.slice(i,i+4);
     const messages=await Promise.allSettled(ids.map(id=>source.customMessage(id)));
     for(const [index,result] of messages.entries()){
@@ -124,6 +128,7 @@ export async function scanCustomMailbox({gmail,mailbox,shopAddresses,previous,no
         else if(!signal.aborted){failed=true;failureStatus=result.reason?.status||0;}
         continue;
       }
+      onStage('parse');
       const message=verifiedCustomMessage(result.value,mailbox,shopAddresses);
       if(!message||message.id!==id||message.receivedAt<sweep.after*1000||message.receivedAt>=sweep.before*1000){
         ignored.add(id);
@@ -136,7 +141,7 @@ export async function scanCustomMailbox({gmail,mailbox,shopAddresses,previous,no
     if(failed)break;
   }
   const truncated=!sweep.complete||pending.some(id=>!events.has(id)&&!ignored.has(id));
-  return {scanVersion,checkedAt:new Date(now).toISOString(),events:[...events.values()],ignoredIds:[...ignored],
+  return {scanVersion,checkedAt:new Date(now).toISOString(),listed:listed.size,events:[...events.values()],ignoredIds:[...ignored],
     failed,failureStatus,truncated,...(truncated?{sweep}:{})};
 }
 
@@ -144,35 +149,45 @@ export async function scanCustomMailbox({gmail,mailbox,shopAddresses,previous,no
 // Use the existing encrypted Gmail storage, never a plaintext checkpoint, the
 // shared order history or function logs, for this limited replay window.
 export async function syncCustomMail({store,gmail,cache,now=Date.now(),parse=parseCustomMail,
-  reconcile=reconcileCustomMail,queue=refreshSupplierQueue,bodyLimit=120}){
+  reconcile=reconcileCustomMail,queue=refreshSupplierQueue,bodyLimit=120,verifyCount=0}){
   const signal=AbortSignal.timeout(15000);
   const {accounts}=await gmail.status();
   const connected=accounts.filter(a=>a.connected).map(a=>a.email);
   const shopAddresses=accounts.map(a=>a.email);
-  const paused=accounts.filter(a=>a.needsReconnect).length;
+  const readOnly=verifyCount>0;
+  const paused=readOnly?Math.max(0,verifyCount-connected.length):accounts.filter(a=>a.needsReconnect).length;
   const previous=await cache.get(checkpointId)||{};
-  const snapshots=await Promise.allSettled(connected.map(mailbox=>
-    scanCustomMailbox({gmail,mailbox,shopAddresses,now,signal,parse,bodyLimit,previous:previous[mailbox]})));
+  // Only fixed account labels and counts go into the diagnostic report.
+  const checks=connected.map((mailbox,index)=>{
+    const label=mailbox.split('@')[0];
+    return {account:['info','books','yossi','tiferesjudaica'].includes(label)?label:'Mailbox '+(index+1),
+      stage:'connect'};
+  });
+  const snapshots=await Promise.allSettled(connected.map((mailbox,index)=>
+    scanCustomMailbox({gmail,mailbox,shopAddresses,now,signal,parse,bodyLimit,previous:previous[mailbox],
+      onStage:stage=>{checks[index].stage=stage;}})));
   const checkedAt=new Date(now).toISOString(),next={},events=[];
   let errors=0,pending=false;
   const issues=[];
-  function issue(mailbox,status){
+  function issue(check,status){
     errors++;
-    const label=mailbox.split('@')[0];
-    issues.push({account:['info','books','yossi','tiferesjudaica'].includes(label)?label:'Mailbox '+(connected.indexOf(mailbox)+1),
+    if(Number.isInteger(status)&&status>=400&&status<600)check.status=status;
+    issues.push({account:check.account,
       action:status===401?'Reconnect Gmail':status===403?'Check Google access':'Retry pending'});
   }
   for(const [i,snapshot] of snapshots.entries()){
-    const mailbox=connected[i];
+    const mailbox=connected[i],check=checks[i];
     if(snapshot.status==='rejected'){
       if(signal.aborted&&!snapshot.reason?.status?.toString().startsWith('4'))pending=true;
-      else issue(mailbox,snapshot.reason?.status);
+      else issue(check,snapshot.reason?.status);
       if(previous[mailbox])next[mailbox]=previous[mailbox];
       continue;
     }
-    const {checkedAt:unused,...scan}=snapshot.value;
+    const {checkedAt:unused,listed,...scan}=snapshot.value;
     next[mailbox]=scan;
-    if(scan.failed)issue(mailbox,scan.failureStatus);
+    check.listed=listed;
+    check.stage=scan.failed?'read':scan.truncated?'pending':'ok';
+    if(scan.failed)issue(check,scan.failureStatus);
     pending||=scan.truncated;
     events.push(...scan.events);
   }
@@ -180,9 +195,10 @@ export async function syncCustomMail({store,gmail,cache,now=Date.now(),parse=par
   // Revisit every complete thread, including previously parsed notices. A
   // clerk may have added the shop order or corrected its reference since.
   // Do not infer missing signals or drop queue entries from partial snapshots.
-  const complete=connected.length>0&&!pending&&!errors;
+  const complete=connected.length>0&&!pending&&!errors&&(!readOnly||connected.length===verifyCount);
+  const processOrders=complete&&!readOnly;
   let updated=0,review=[];
-  if(complete){
+  if(processOrders){
     events.sort((a,b)=>a.receivedAt-b.receivedAt||a.messageId.localeCompare(b.messageId));
     const result=await reconcile(store,events);
     await queue(store,events,result.matchedIds);
@@ -194,12 +210,13 @@ export async function syncCustomMail({store,gmail,cache,now=Date.now(),parse=par
     }));
   }
   const id=customMailStatusId;
-  const report={id,checkedAt,mailboxes:connected.length,paused,errors,issues,pending,events:events.length,updated};
+  const report={id,checkedAt,mailboxes:connected.length,paused,errors,issues,checks,pending,readOnly,events:events.length,updated};
   await store.transaction(['meta'],tx=>{
     const current=tx.get('meta',id);
     if(current?.checkedAt>checkedAt)return;
-    tx.put('meta',id,{...report,lastSuccessAt:complete?checkedAt:current?.lastSuccessAt||null,
-      review:complete?review:current?.review||[]});
+    tx.put('meta',id,{...report,lastSuccessAt:processOrders?checkedAt:current?.lastSuccessAt||null,
+      verifiedAt:readOnly&&complete?checkedAt:current?.verifiedAt||null,
+      review:processOrders?review:current?.review||[]});
   },{meta:[id]});
   return {...report,review:review.length};
 }

@@ -27,13 +27,19 @@ export function createCustomSupplierCheck({
       // The normal interval is 15 minutes. Only resume sooner if an earlier
       // scan ran out of time or a mailbox needs a retry.
       const previous=await store.get('meta',customMailStatusId);
-      if(previous?.lastSuccessAt&&!previous.pending&&!previous.errors&&now()-Date.parse(previous.lastSuccessAt)<14*60000)
-        return new Response(null,{status:204});
       const mailboxes=(env.GMAIL_MAILBOXES||defaults).split(',').map(s=>s.toLowerCase().trim()).filter(Boolean);
+      // The first complete four-account pass only validates the reader.
+      // A partial pass cannot unlock order processing or overwrite reviews.
+      const fourAccounts=new Set(mailboxes).size===4||previous?.mailboxes===4||previous?.readOnly;
+      const verifyCount=fourAccounts&&!previous?.verifiedAt?4:0;
+      const lastCheck=previous?.readOnly?previous.verifiedAt:previous?.lastSuccessAt;
+      if(!verifyCount&&lastCheck&&!previous.pending&&!previous.errors&&now()-Date.parse(lastCheck)<14*60000)
+        return new Response(null,{status:204});
       const cache=new HostedGmailStore(store,gmailEncryptionKey(env));
       const gmail=makeGmail({env,mailboxes,store:cache,fetcher:bounded});
-      const {mailboxes:connected,errors,pending,events,updated,review}=await run({store,cache,gmail,now:now()});
-      console.info('Custom supplier email check',{connected,errors,pending,events,updated,review});
+      const {mailboxes:connected,paused,errors,pending,events,updated,review,readOnly,checks}=await run({
+        store,cache,gmail,now:now(),verifyCount});
+      console.info('Custom supplier email check',{connected,paused,errors,pending,events,updated,review,readOnly,checks});
       return new Response(null,{status:errors?502:204});
     }catch{
       console.error('Custom supplier email check could not finish.');

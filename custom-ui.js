@@ -149,7 +149,14 @@ function customMailState(){
   else if(!mailReminders.mailboxes)note='No active mailboxes. Sign in as Shop owner and reconnect Gmail.';
   else if(mailReminders.errors)note='Mail check '+timestamp(mailReminders.checkedAt)+' · '+mailReminders.errors+' of '+mailReminders.mailboxes+' need a retry. '+(mailReminders.issues||[]).map(i=>i.account+' · '+i.action).join(' / ')+' · Retrying every 3 minutes.';
   else if(mailReminders.pending)note='The mail scan is still in progress. It will resume within 3 minutes.';
+  else if(mailReminders.readOnly&&!mailReminders.verifiedAt)note='Waiting for all mailboxes to complete the read-only check.';
+  else if(mailReminders.readOnly)note='Read-only Gmail check passed '+timestamp(mailReminders.verifiedAt)+' · '+mailReminders.mailboxes+' mailboxes. No orders or tasks changed.';
   else note='Gmail checked '+timestamp(mailReminders.lastSuccessAt||mailReminders.checkedAt)+' · '+mailReminders.mailboxes+' mailboxes';
+  if(!reminderProblem&&remindersLoaded&&mailReminders.checks?.length){
+    const labels={info:'Info',books:'Books',yossi:'Yossi',tiferesjudaica:'Gmail'};
+    note+=' · '+mailReminders.checks.map(c=>(labels[c.account]||c.account)+' '+(c.stage==='ok'?
+      (c.listed?c.listed+' match'+(c.listed===1?'':'es'):'OK (no matches)'):c.stage)).join(' · ')+'.';
+  }
   const reconnect=mailReminders.paused||mailReminders.issues?.some(i=>i.action==='Reconnect Gmail');
   if(mailReminders.paused&&mailReminders.mailboxes)note+=' · '+mailReminders.paused+' need reconnection.';
   return `<p class="work-check">${esc(note)} ${reconnect?'<button class="text-button" id="custom-mailboxes">Shop mailboxes ↗</button> ':''}Mail is checked every 15 minutes. Messages are never sent automatically.</p>`;
