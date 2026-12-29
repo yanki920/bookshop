@@ -4,7 +4,24 @@ const clone=o=>JSON.parse(JSON.stringify(o));
 function text(v,name,max=500){if(typeof v!=='string'||!v.trim()||v.length>max)throw Error('Enter a valid '+name+'.');return v.trim();}
 function file(f,pdf=false,allowedFiles){if(!f)return null;if(allowedFiles?.has(f.data)&&/^\/api\/files\/[a-f0-9-]{36}$/.test(f.data))return {name:String(f.name).slice(0,200),data:f.data};if(typeof f.name!=='string'||typeof f.data!=='string'||f.data.length>(pdf?5600000:1800000)||!new RegExp('^data:'+(pdf?'(application/pdf|image/(jpeg|png|webp))':'image/(jpeg|png|webp)')+';base64,[A-Za-z0-9+/=]+$').test(f.data))throw Error(pdf?'Choose an invoice under 4 MB.':'Choose an image under 1 MB.');return {name:f.name.slice(0,200),data:f.data};}
 function totals(o){return o.lines.reduce((a,l)=>({invoiced:a.invoiced+l.quantity,good:a.good+(l.checked?l.good:0),damaged:a.damaged+(l.checked?l.damaged:0),missing:a.missing+(l.checked?l.quantity-l.good-l.damaged:0),unchecked:a.unchecked+(l.checked?0:1)}),{invoiced:0,good:0,damaged:0,missing:0,unchecked:0});}
-function draft(o){const issues=o.lines.filter(l=>l.checked&&(l.damaged||l.quantity-l.good-l.damaged));if(!issues.length)return '';return `Subject: Invoice ${o.number} — delivery issue\n\nDear ${o.supplier},\n\nRegarding invoice ${o.number}:\n\n`+issues.map(l=>{const missing=l.quantity-l.good-l.damaged;return (l.code?l.code+' — ':'')+l.title+'\n'+(missing?'We ordered '+l.quantity+' and received only '+(l.good+l.damaged)+'. Please send the '+missing+' missing '+(missing===1?'item.':'items.'):'')+(missing&&l.damaged?'\n':'')+(l.damaged?l.damaged+(l.damaged===1?' item arrived damaged.':' items arrived damaged.')+' Please arrange a replacement.':'')+(l.notes?'\n'+l.notes:'')+(l.damaged&&l.photos.length?'\nDamage photos saved with this invoice.':'');}).join('\n\n')+'\n\nThank you,\nTiferes Judaica';}
+function draft(o){const issues=o.lines.filter(l=>l.checked&&(l.damaged||l.quantity-l.good-l.damaged));if(!issues.length)return '';return `Subject: Invoice ${o.number.replace(/[\r\n]+/g,' ')} — delivery issue\n\nDear ${o.supplier},\n\nRegarding invoice ${o.number}:\n\n`+issues.map(l=>{const missing=l.quantity-l.good-l.damaged;return (l.code?l.code+' — ':'')+l.title+'\n'+(missing?'We ordered '+l.quantity+' and received only '+(l.good+l.damaged)+'. Please send the '+missing+' missing '+(missing===1?'item.':'items.'):'')+(missing&&l.damaged?'\n':'')+(l.damaged?l.damaged+(l.damaged===1?' item arrived damaged.':' items arrived damaged.')+' Please arrange a replacement.':'')+(l.damaged&&l.photos.length?'\nDamage photos saved with this invoice.':'');}).join('\n\n')+'\n\nThank you,\nTiferes Judaica';}
+function supplierEmail(invoice){
+ if(invoice.status!=='checked'||totals(invoice).unchecked)return null;
+ const message=draft(invoice);
+ if(!message)return null;
+ const split=message.indexOf('\n\n');
+ return {subject:message.slice(9,split).replace(/[\r\n]+/g,' '),body:message.slice(split+2)};
+}
+function composeSupplierEmail(to,subject,body){
+ const recipient=String(to||'').trim();
+ if(!/^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/i.test(recipient))
+   throw Error('Enter one supplier email address.');
+ if(!subject.trim()||/[\r\n]/.test(subject)||!body.trim())throw Error('Enter a subject and message.');
+ const params=new URLSearchParams({view:'cm',fs:'1',to:recipient,su:subject.trim(),body:body.trim()});
+ const link='https://mail.google.com/mail/?'+params.toString();
+ if(link.length>7900)throw Error('This email is long. Use Copy message and paste it into Gmail.');
+ return link;
+}
 function create(input,{id,at,allowedFiles}){const o={id,number:text(input.number,'invoice number',100),supplier:text(input.supplier,'supplier',100),invoiceDate:text(input.invoiceDate,'invoice date',10),expectedDate:text(input.expectedDate||input.invoiceDate,'expected date',10),status:'awaiting',version:1,createdAt:at,completedAt:null,originalFile:file(input.originalFile,true,allowedFiles),history:[],reviews:[]};
 for(const d of [o.invoiceDate,o.expectedDate])if(!/^\d{4}-\d{2}-\d{2}$/.test(d)||Number.isNaN(Date.parse(d)))throw Error('Enter a valid invoice date.');
 if(!Array.isArray(input.lines)||!input.lines.length||input.lines.length>200)throw Error('Add between 1 and 200 invoice lines.');o.lines=input.lines.map((l,i)=>{if(!Number.isInteger(l.quantity)||l.quantity<1||l.quantity>10000)throw Error('Check the invoiced quantities.');return {id:'line-'+(i+1),title:text(l.title,'item title'),code:String(l.code||'').slice(0,100),quantity:l.quantity,checked:false,good:0,damaged:0,notes:'',photos:[]};});o.originalLines=clone(o.lines.map(({id,title,code,quantity})=>({id,title,code,quantity})));o.history.push({at,by:text(input.worker,'worker name',100),text:'Invoice registered',snapshot:null});return o;}
@@ -27,6 +44,9 @@ function allocationSamples(){return [{invoiceId:'invoice-label-demo',version:1,r
 function saveAllocations(invoice,existing,input){if(input.version!==existing.version)throw Error('Customer allocations changed in another window. Reopen before saving.');if(!Array.isArray(input.rows)||input.rows.length>200)throw Error('Use at most 200 reservations per invoice.');const seen=new Set();const rows=input.rows.map((r,i)=>{const line=invoice.lines.find(l=>l.id===r.lineId);if(!line)throw Error('Choose an invoice item for each reservation.');if(!Number.isInteger(r.reserved)||r.reserved<1||!Number.isInteger(r.ready)||r.ready<0||r.ready>r.reserved)throw Error('Ready quantity must be between zero and the reserved quantity.');const id=String(r.id||'allocation-'+i);if(seen.has(id))throw Error('Duplicate customer reservation.');seen.add(id);return {id,lineId:line.id,customer:text(r.customer,'customer name',200),...(r.orderId?{orderId:String(r.orderId)}:{}),orderReference:String(r.orderReference||'').slice(0,100),reserved:r.reserved,ready:r.ready,location:String(r.location||'').slice(0,200)};});for(const line of invoice.lines){const assigned=rows.filter(r=>r.lineId===line.id);if(assigned.reduce((n,r)=>n+r.reserved,0)>line.quantity)throw Error('Customer reservations exceed the invoiced quantity for '+line.title+'.');if(assigned.reduce((n,r)=>n+r.ready,0)>(line.checked?line.good:0))throw Error('Save good received quantities in the supplier checklist before marking items received for customers.');}const removedOrderIds=(existing.removedOrderIds||[]).filter(id=>!rows.some(row=>row.orderId===id));
 return {invoiceId:invoice.id,version:existing.version+1,rows,...(removedOrderIds.length?{removedOrderIds}:{})};}
 function allocationLabels(invoice,allocation){saveAllocations(invoice,allocation,{version:allocation.version,rows:allocation.rows});return allocation.rows.filter(r=>r.reserved>0).map(r=>({...r,title:invoice.lines.find(l=>l.id===r.lineId).title,code:invoice.lines.find(l=>l.id===r.lineId).code,invoiceNumber:invoice.number}));}
-const model={create,update,totals,draft,samples,allocationSamples,saveAllocations,allocationLabels};
+function stickerCount(invoice,row){
+ return invoice.status==='checked'?row.ready:row.reserved;
+}
+const model={create,update,totals,draft,supplierEmail,composeSupplierEmail,samples,allocationSamples,saveAllocations,allocationLabels,stickerCount};
 if(typeof module!=='undefined'&&module.exports)module.exports=model;else root.DeliveryModel=model;
 })(globalThis);
