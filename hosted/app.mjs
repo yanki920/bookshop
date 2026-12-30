@@ -1,4 +1,5 @@
 import {supplierFollowups,dismissFollowup} from './custom-queue.mjs';
+import {sameInvoice,tradeMailStatusId,tradeMailSummary} from './trade-invoice-key.mjs';
 import {deliveryReader} from './delivery-reader.mjs';
 import {compareDeliveries,createDeliveryScan} from './delivery-suggestions.mjs';
 import {readDeliveryScan} from './delivery-scan-cache.mjs';
@@ -152,6 +153,7 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  if(request.method==='GET'){
  if(path==='/api/orders')return json((await store.list('orders')).filter(o=>!o.deleted));
  if(path==='/api/invoices')return json(await store.list('invoices'));
+ if(path==='/api/invoice-mail-status')return json(tradeMailSummary(await store.get('meta',tradeMailStatusId)));
  if(path==='/api/suppliers')return json(await store.list('suppliers'));
  const a=path.match(/^\/api\/invoice-allocations\/([\w-]+)$/);if(a){const s=await store.snapshot(['orders','invoices','allocations']),list=k=>s.rows.filter(r=>r.collection===k).map(r=>r.document),invoice=need(list('invoices').find(i=>i.id===a[1]));return json(Chain.plan(invoice,list('allocations').find(r=>r.invoiceId===invoice.id),list('orders'),list('allocations')));}
  throw new HostedError('Not found.',404);}
@@ -193,7 +195,7 @@ export function createHostedApp({env=process.env,store:providedStore,erplyFetche
  },input.action==='edit'?{}:{orders:[orderMatch[1]]}));
  const allowedFiles=await validateFileReferences(input,'shop',null,actor,store);
  const allocMatch=path.match(/^\/api\/invoice-allocations\/([\w-]+)$/),invoiceMatch=path.match(/^\/api\/invoices\/([\w-]+)$/);
- if(path==='/api/invoices'||invoiceMatch||allocMatch)return json(await store.transaction(['orders','invoices','allocations','team','suppliers'],tx=>{if(allocMatch){const invoice=need(tx.get('invoices',allocMatch[1])),existing=tx.get('allocations',invoice.id)||{invoiceId:invoice.id,version:0,rows:[]};let result=Delivery.saveAllocations(invoice,existing,input);result=Chain.plan(invoice,result,tx.list('orders'),tx.list('allocations'));return receiveChain(tx,invoice,result,input.worker||'Delivery desk');}let invoice,assigned;if(path==='/api/invoices'){invoice=Delivery.create(input,{id:randomUUID(),at:now(),allowedFiles});if(tx.list('invoices').some(i=>i.supplier.toLowerCase()===invoice.supplier.toLowerCase()&&i.number.toLowerCase()===invoice.number.toLowerCase()))throw new HostedError('This supplier invoice is already registered.',409);assigned=Chain.plan(invoice,null,tx.list('orders'),tx.list('allocations'));}else{const existing=need(tx.get('invoices',invoiceMatch[1]));assigned=Chain.plan(existing,tx.get('allocations',existing.id),tx.list('orders'),tx.list('allocations'));invoice=Delivery.update(existing,input,now(),allowedFiles);}receiveChain(tx,invoice,assigned,input.worker||'Delivery desk');if(path==='/api/invoices')remember(tx,invoice.supplier);return invoice;}));
+ if(path==='/api/invoices'||invoiceMatch||allocMatch)return json(await store.transaction(['orders','invoices','allocations','team','suppliers'],tx=>{if(allocMatch){const invoice=need(tx.get('invoices',allocMatch[1])),existing=tx.get('allocations',invoice.id)||{invoiceId:invoice.id,version:0,rows:[]};let result=Delivery.saveAllocations(invoice,existing,input);result=Chain.plan(invoice,result,tx.list('orders'),tx.list('allocations'));return receiveChain(tx,invoice,result,input.worker||'Delivery desk');}let invoice,assigned;if(path==='/api/invoices'){invoice=Delivery.create(input,{id:randomUUID(),at:now(),allowedFiles});if(tx.list('invoices').some(i=>sameInvoice(i,invoice)))throw new HostedError('This supplier invoice is already registered.',409);assigned=Chain.plan(invoice,null,tx.list('orders'),tx.list('allocations'));}else{const existing=need(tx.get('invoices',invoiceMatch[1]));assigned=Chain.plan(existing,tx.get('allocations',existing.id),tx.list('orders'),tx.list('allocations'));invoice=Delivery.update(existing,input,now(),allowedFiles);}receiveChain(tx,invoice,assigned,input.worker||'Delivery desk');if(path==='/api/invoices')remember(tx,invoice.supplier);return invoice;}));
  throw new HostedError('Not found.',404);
  }catch(err){return json({error:err instanceof HostedError?err.message:err.message?.includes('Another')?err.message:'Could not save this change. '+(err.message||'Please try again.')},err.status||(/Another|changed|Refresh/.test(err.message||'')?409:400));}};
 }

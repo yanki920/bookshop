@@ -13,4 +13,9 @@ export class SupabaseStore {
  async statFile(id){const rows=await(await this.request('/storage/v1/object/list/bookshop-files',{method:'POST',body:{prefix:id,limit:2}})).json();return rows.find(r=>r.name===id)?.metadata;}
  async writeFile(id,bytes,type){const response=await this.fetch(this.url+'/storage/v1/object/bookshop-files/'+id,{method:'POST',headers:{apikey:this.key,Authorization:'Bearer '+this.key,'Content-Type':type,'x-upsert':'true'},body:bytes});if(!response.ok)throw new HostedError('Could not restore a private attachment.',503);}
  async readFile(id){return this.request('/storage/v1/object/bookshop-files/'+id);}
+ // Only for a newly staged private PDF that lost a race with another import.
+ async discardStagedFile(id){
+  if(!/^[a-f0-9-]{36}$/.test(id)||await this.get('files',id))return;
+  await this.request('/storage/v1/object/bookshop-files',{method:'DELETE',body:{prefixes:[id]}});
+ }
 }

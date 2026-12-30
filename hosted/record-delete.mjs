@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {HostedError} from './store.mjs';
 import Chain from '../delivery-chain.js';
+import {tradeInvoiceKey} from './trade-invoice-key.mjs';
 
 // Restrict this endpoint to a small set of explicit actions. Record IDs are
 // data, never table names. Preserve independent order history on deletion.
@@ -154,6 +155,12 @@ function apply(tx,actor,input) {
 export async function deleteRecord(store,actor,input) {
   check(actor,input);
   const keys={team:['workspace'],profiles:[input.id],allocations:[input.id],orders:[input.id],suppliers:[input.id]};
+  if(input.kind==='invoice'&&input.preview!==true)return store.transaction(collections.invoice,tx=>{
+    const key=tradeInvoiceKey(tx.get('invoices',input.id));
+    const result=apply(tx,actor,input);
+    if(key)tx.put('meta',key,{id:key,deleted:true});
+    return result;
+  },keys);
   if(input.kind==='label')return store.transaction(collections.label,tx=>apply(tx,actor,input),{invoices:[input.id]});
   return store.transaction(collections[input.kind],tx=>apply(tx,actor,input),keys);
 }

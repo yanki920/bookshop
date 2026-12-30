@@ -7,17 +7,65 @@ const safeHeader=value=>{if(typeof value!=='string'||/[\r\n\0]/.test(value))thro
 const address=value=>{safeHeader(value);const found=value.match(/<([^<>]+)>/);const email=(found?found[1]:value).trim();if(!MAIL.test(email))throw new GmailError('Invalid email address.');return email.toLowerCase();};
 function textBody(part){if(part?.mimeType==='text/plain'&&part.body?.data)return Buffer.from(part.body.data,'base64url').toString('utf8');return (part?.parts||[]).map(textBody).filter(Boolean).join('\n');}
 const invoiceTypes=new Set(['application/pdf','image/jpeg','image/png','image/webp']);
+const invoiceLimit=4000000;
 const partKey=p=>String(p.partId??'');
+function supportedInvoicePart(p){
+ const size=Number(p.body?.size);
+ return typeof p.filename==='string'&&p.filename.trim()&&/^(?:[0-9]+(?:\.[0-9]+)*)?$/.test(partKey(p))&&
+   invoiceTypes.has(p.mimeType)&&Number.isInteger(size)&&size>0&&size<=invoiceLimit;
+}
 function invoiceParts(p){
  if(!p)return [];
- const size=Number(p.body?.size);
- return [...(typeof p.filename==='string'&&p.filename.trim()&&/^(?:[0-9]+(?:\.[0-9]+)*)?$/.test(partKey(p))&&invoiceTypes.has(p.mimeType)&&Number.isInteger(size)&&size>0&&size<=4000000?[p]:[]),...(p.parts||[]).flatMap(invoiceParts)];
+ return [...(supportedInvoicePart(p)?[p]:[]),...(p.parts||[]).flatMap(invoiceParts)];
+}
+// Scheduled invoice parsing only accepts the outer message's own files.
+// Resolve each public part ID to an attachment only within this response.
+function scheduledPdfParts(payload){
+ const files=new Map(),stack=[payload];
+ let visited=0;
+ while(stack.length){
+  const p=stack.pop();
+  visited++;
+  if(!p)continue;
+  const type=String(p.mimeType||'').toLowerCase();
+  if(type.startsWith('message/'))continue;
+  if((p.headers||[]).some(h=>h.name?.toLowerCase()==='content-disposition'&&/^\s*inline\b/i.test(h.value)))continue;
+  if(type==='application/pdf'){
+   if(!supportedInvoicePart(p))continue;
+   const key=partKey(p);
+   if(files.has(key))throw new GmailError('Ambiguous invoice attachment.',502);
+   if(files.size>=20)throw new GmailError('Too many invoice attachments.',502);
+   files.set(key,p);
+  }else if((!type||type.startsWith('multipart/'))&&Array.isArray(p.parts)){
+   if(visited+stack.length+p.parts.length>256)throw new GmailError('Too many message parts.',502);
+   for(let i=p.parts.length-1;i>=0;i--)stack.push(p.parts[i]);
+  }
+ }
+ return files;
 }
 function invoiceBytesMatch(type,b){
- return type==='application/pdf'?b.subarray(0,5).toString('ascii')==='%PDF-':
+ return type==='application/pdf'?b.subarray(0,5).equals(Buffer.from('%PDF-')):
  type==='image/png'?b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])):
  type==='image/jpeg'?b.length>=3&&b[0]===255&&b[1]===216&&b[2]===255:
  type==='image/webp'&&b.subarray(0,4).toString('ascii')==='RIFF'&&b.subarray(8,12).toString('ascii')==='WEBP';
+}
+async function readInvoiceBytes(part,fetchAttachment){
+ const size=Number(part.body.size),attachmentId=part.body.attachmentId;
+ let data=part.body.data;
+ if(attachmentId){
+  if(typeof attachmentId!=='string'||!/^[a-zA-Z0-9_-]+$/.test(attachmentId))throw new GmailError('Invalid attachment identifier.');
+  const response=await fetchAttachment(attachmentId);
+  if(response?.size!=null&&Number(response.size)!==size)throw new GmailError('The invoice file did not match its reported size.');
+  data=response?.data;
+ }
+ if(typeof data!=='string'||data.length>4*Math.ceil(size/3)||!/^[A-Za-z0-9_-]+={0,2}$/.test(data)||
+    (data.endsWith('=')&&data.length%4!==0))
+  throw new GmailError('The invoice file was not returned by Gmail.');
+ const bytes=Buffer.from(data,'base64url');
+ if(!bytes.length||bytes.length!==size||bytes.length>invoiceLimit||!invoiceBytesMatch(part.mimeType,bytes)||
+    bytes.toString('base64url')!==data.replace(/=+$/,''))
+  throw new GmailError('The invoice file did not match its reported type or size.');
+ return bytes;
 }
 export function configStatus(env=process.env){const required=['GMAIL_CLIENT_ID','GMAIL_CLIENT_SECRET','GMAIL_REDIRECT_URI'];return {configured:required.every(k=>!!env[k]),missing:required.filter(k=>!env[k])};}
 
@@ -124,6 +172,26 @@ export function createHostedGmailService({env=process.env,mailboxes=[],store,fet
     if(!/^[a-zA-Z0-9_-]+$/.test(id))throw new GmailError('Invalid message identifier.');
     return deliveryParts(await read('/'+id+'?format=full'));
    },
+   async invoiceSource(id){
+    if(typeof id!=='string'||!/^[a-zA-Z0-9_-]+$/.test(id))throw new GmailError('Invalid message identifier.');
+    const m=await read('/'+id+'?format=full');
+    if(m?.id!==id)throw new GmailError('Unexpected message identifier.',502);
+    const headers=m.payload?.headers||[];
+    const single=name=>{
+     const matches=headers.filter(h=>h.name?.toLowerCase()===name);
+     return matches.length===1&&typeof matches[0].value==='string'?matches[0].value:'';
+    };
+    const files=scheduledPdfParts(m.payload);
+    return {id,from:single('from'),subject:single('subject'),
+      authenticationResults:headers.find(h=>h.name?.toLowerCase()==='authentication-results')?.value||'',
+      receivedAt:Number(m.internalDate),labelIds:m.labelIds||[],
+      attachments:[...files].map(([partId,p])=>({partId,name:p.filename,mimeType:p.mimeType,size:Number(p.body.size)})),
+      async readPdf(partId){
+       const part=files.get(partId);
+       if(!part)throw new GmailError('Invoice attachment not found or unsupported.',404);
+       return readInvoiceBytes(part,attachmentId=>read('/'+id+'/attachments/'+attachmentId));
+      }};
+   },
    // Internal scheduled reader. Do not expose the supplier thread or delivery
    // headers through the general message API. Never fetch attachment content.
    async customMessage(id){
@@ -153,11 +221,7 @@ export function createHostedGmailService({env=process.env,mailboxes=[],store,fet
   if(typeof partId!=='string'||!/^(?:[0-9]+(?:\.[0-9]+)*)?$/.test(partId))throw new GmailError('Invalid attachment identifier.');
   const m=await rawMessage(email,id),part=invoiceParts(m.payload).find(p=>partKey(p)===partId);
   if(!part)throw new GmailError('Invoice attachment not found or unsupported.',404);
-  let data=part.body.data;
-  if(part.body.attachmentId){if(!/^[a-zA-Z0-9_-]+$/.test(part.body.attachmentId))throw new GmailError('Invalid attachment identifier.');data=(await gmail(email,'messages/'+id+'/attachments/'+part.body.attachmentId)).data;}
-  if(typeof data!=='string'||data.length>5333336||!/^[A-Za-z0-9_-]+={0,2}$/.test(data))throw new GmailError('The invoice file was not returned by Gmail.');
-  const bytes=Buffer.from(data,'base64url');
-  if(!bytes.length||bytes.length!==Number(part.body.size)||!invoiceBytesMatch(part.mimeType,bytes))throw new GmailError('The invoice file did not match its reported type or size.');
+  const bytes=await readInvoiceBytes(part,attachmentId=>gmail(email,'messages/'+id+'/attachments/'+attachmentId));
   return {name:part.filename,mimeType:part.mimeType,data:enc(bytes)};
  }
  async function listMessages(email,{query,pageToken}={}){if(typeof query!=='string'||!query.trim()||query.length>500)throw new GmailError('Enter a supplier name, address or order reference.');const q=new URLSearchParams({q:query,maxResults:'5',...(pageToken?{pageToken}: {})});const list=await gmail(email,'messages?'+q);return {mailbox:account(email),messages:list.messages||[],nextPageToken:list.nextPageToken||null};}

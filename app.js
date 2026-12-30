@@ -521,14 +521,42 @@ async function refreshMailboxes(){try{gmailStatus=await api('/api/gmail/status')
 async function showGmailMessage(m,invoiceOnly=false){if(hostedStorage&&m.preview){try{m=await api('/api/gmail/message?'+new URLSearchParams({email:m.mailbox,id:m.id}));}catch(error){toast(error.message);return;}}$('#gmail-detail').innerHTML=`<div class="modal-heading"><div><div class="eyebrow">${esc(m.mailbox)}</div><h2>${esc(m.subject||'Supplier email')}</h2></div><button class="close" data-close="gmail-dialog" aria-label="Close">×</button></div><div class="form-body"><p>From: ${esc(m.from)}</p><pre class="draft mail-body">${esc(m.text||m.snippet||'No plain-text content. Open this email in Gmail to view its attachments or formatting.')}</pre>${(m.invoiceAttachments||[]).map((a,i)=>`<button type="button" class="secondary" data-mail-invoice="${i}">Read invoice: ${esc(a.name)}</button>`).join('')}${invoiceOnly&&!m.invoiceAttachments?.length?'<p>No supported PDF or photo found in this email.</p>':''}<form id="gmail-draft" ${invoiceOnly?'hidden':''}><label class="field-label">Draft reply<textarea class="note-input" name="body" required rows="7" placeholder="Write the follow-up you want to save in Gmail…"></textarea></label><p class="hint">Creates a real draft in ${esc(m.mailbox)}, attached to this email thread. It will not send the email.</p><button class="primary">Save draft in Gmail</button></form></div>`;$('#gmail-dialog').showModal();bindClose();document.querySelectorAll('[data-mail-invoice]').forEach(button=>button.onclick=async()=>{const part=m.invoiceAttachments[Number(button.dataset.mailInvoice)];if(!part)return;button.disabled=true;try{const res=await api('/api/gmail/invoice-attachment?'+new URLSearchParams({email:m.mailbox,id:m.id,part:part.partId}));const base64=res.data.replace(/-/g,'+').replace(/_/g,'/');const file=new File([Uint8Array.from(atob(base64),c=>c.charCodeAt(0))],res.name,{type:res.mimeType});$('#gmail-dialog').close();uploadInvoice(file);}catch(e){toast(e.message);button.disabled=false;}});$('#gmail-draft').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await api('/api/gmail/drafts',{email:m.mailbox,messageId:m.id,body:new FormData(e.target).get('body')});$('#gmail-dialog').close();toast('Draft saved in '+m.mailbox+'. No email sent.');}catch(err){toast(err.message);b.disabled=false;}};}
 
 let invoices=[],invoiceFilter='all',invoiceSearch='',invoiceWorker='Shop team';
-async function refreshInvoices(){if(hostedStorage&&hostedInvoicesRevision===sharedRevision)return;invoices=await api('/api/invoices');if(hostedStorage)hostedInvoicesRevision=sharedRevision;}
+let tradeMailStatus=null;
+async function refreshInvoices(){
+ if(hostedStorage&&hostedInvoicesRevision===sharedRevision)return;
+ const revision=sharedRevision;
+ const [records,mail]=await Promise.all([
+   api('/api/invoices'),
+   hostedStorage?api('/api/invoice-mail-status').catch(()=>null):null
+ ]);
+ invoices=records;
+ tradeMailStatus=mail;
+ if(hostedStorage)hostedInvoicesRevision=revision;
+}
+function automaticInvoiceNotice(){
+ if(!hostedStorage)return '';
+ const state=tradeMailStatus;
+ let note='Lehmanns invoices are imported from Gmail every 15 minutes.';
+ if(!state)note+=' Import status unavailable.';
+ else if(!state.checkedAt)note+=' Waiting for the first check.';
+ else{
+   note+=' Last check '+timestamp(state.checkedAt)+'.';
+   if(state.readOnly)note+=' Initial read-only check. Imports start on the next successful run.';
+   if(state.connected<state.configured)note+=' '+(state.configured-state.connected)+' mailbox(es) need reconnection.';
+   if(state.errors)note+=' Some mail could not be read. The shop will retry.';
+   if(state.pending)note+=' More messages will be checked on the next run.';
+   if(state.review)note+=' '+state.review+' email(s) need review in Gmail.';
+ }
+ return '<p class="invoice-import-status" role="status">'+esc(note)+'</p>';
+}
 async function renderInvoiceDesk(){
  try{
   await refreshInvoices();
   if(view!=='deliveries')return;
   const rows=invoices.filter(o=>(invoiceFilter==='all'||invoiceFilter==='open'&&o.status!=='checked'||
     invoiceFilter==='issues'&&o.status==='checked'&&(DeliveryModel.totals(o).missing||DeliveryModel.totals(o).damaged))&&
-    (o.number+' '+o.supplier).toLowerCase().includes(invoiceSearch.trim().toLowerCase()));
+    (o.number+' '+o.supplier).toLowerCase().includes(invoiceSearch.trim().toLowerCase()))
+    .sort((a,b)=>b.invoiceDate.localeCompare(a.invoiceDate)||b.number.localeCompare(a.number));
   const fromMail=hostedStorage&&authUser?.role==='manager';
   const actions=`<div class="delivery-tools">
     ${fromMail?'<button class="secondary" id="invoice-from-mail">Find invoice in Gmail</button>':''}
@@ -539,8 +567,8 @@ async function renderInvoiceDesk(){
     const progress=finished?(issues?t.missing+' missing · '+t.damaged+' damaged':'All in good condition'):
       o.status==='checking'?(o.lines.length-t.unchecked)+' / '+o.lines.length+' lines checked':'Awaiting delivery';
     return `<article class="delivery-row">
-      <div><button type="button" class="order-link" data-invoice-labels="${esc(o.id)}"><strong>${esc(o.number)}</strong></button>
-        <span class="subtext">${esc(o.supplier)} · ${date(o.expectedDate)} · ${t.invoiced} units</span>
+      <div><button type="button" class="order-link" data-invoice-labels="${esc(o.id)}"><strong>${esc(o.number)}</strong></button> ${o.source==='lehmanns-gmail'?'<span class="badge green">Gmail</span>':''}
+        <span class="subtext">${esc(o.supplier)} · ${date(o.source==='lehmanns-gmail'?o.invoiceDate:o.expectedDate)} · ${o.lines.length} lines · ${t.invoiced} units</span>
         <span class="badge ${issues?'orange':finished?'green':o.status==='checking'?'blue':''}">${progress}</span></div>
       <button class="secondary" data-invoice-labels="${esc(o.id)}">Customer books &amp; stickers</button>
       <button class="${issues?'issue-action':'primary'}" data-invoice="${esc(o.id)}">${finished?(issues?'Review supplier email':'View report'):o.status==='checking'?'Continue check':'Check delivery'}</button>
@@ -548,6 +576,7 @@ async function renderInvoiceDesk(){
   };
   $('#content').innerHTML=`<section class="delivery-desk panel">
     <div class="delivery-heading"><h2>Delivery invoices</h2>${actions}</div>
+    ${automaticInvoiceNotice()}
     <div class="delivery-steps">
       <div><b>1</b><div><h3>Customer books &amp; stickers</h3><p>Open an invoice to see who ordered each book. Print one sticker per reserved copy.</p></div></div>
       <div><b>2</b><div><h3>Check delivery</h3><p>Count every item, including shop stock. Review one supplier email for missing or damaged items.</p></div></div>
@@ -557,7 +586,7 @@ async function renderInvoiceDesk(){
       <label class="search"><input id="invoice-search" aria-label="Find invoice" placeholder="Invoice number or supplier…" value="${esc(invoiceSearch)}"></label></div>
       ${rows.map(invoiceRow).join('')||'<p class="delivery-empty">No invoices match this filter.</p>'}`:
       `<div class="delivery-empty"><h3>No invoices saved yet</h3>
-       <p>A delivery email confirms arrival. Open the supplier’s invoice to see the books and quantities.</p>
+       <p>${hostedStorage?'Lehmanns invoices from the last 30 days appear here automatically. Upload other suppliers’ invoices below.':'Open a supplier invoice to see the books and quantities.'}</p>
        <button class="primary" id="first-invoice">Upload invoice</button>
        ${hostedStorage&&!fromMail?'<p>Sign in as Shop owner to find an invoice in Gmail.</p>':''}</div>`}
     </section>${hostedStorage?'<section id="delivery-suggestions" class="panel"></section>':''}`;
@@ -734,12 +763,15 @@ function bindInvoiceDraft(){
 
 async function openInvoiceLabels(id){try{await load();await refreshInvoices();const o=invoices.find(x=>x.id===id),allocation=await api('/api/invoice-allocations/'+id);const candidates=orders.filter(order=>order.kind==='Customer'&&order.status!=='collected'&&order.status!=='new'&&order.supplier.toLowerCase()===o.supplier.toLowerCase());const countFor=row=>DeliveryModel.stickerCount(o,row);
 const count=allocation.rows.reduce((n,r)=>n+countFor(r),0);
+const bookTitle=r=>orders.find(order=>order.id===r.orderId)?.book||o.lines.find(line=>line.id===r.lineId)?.title||'';
 showInvoiceDialog(invoiceHeader(o.number,o.supplier+' · 1 / 2 · CUSTOMER BOOKS & STICKERS')+`<div class="detail-body">
 <div class="delivery-nav"><strong aria-current="step">Customer books &amp; stickers</strong><button class="secondary" id="back-to-supplier">${o.status==='checked'?'Review delivery':'Check delivery'} →</button></div>
 <div class="check-guide"><div><h3>${count} customer ${count===1?'sticker':'stickers'}</h3>
 <p>${o.status==='checked'?'Only copies checked in good condition are included.':'One sticker per reserved copy. Set aside the books in the order shown.'} Printing does not change orders.</p></div>
 <button class="primary" id="print-invoice-labels" ${count?'':'disabled'}>Print customer stickers</button></div>
-<div class="table-wrap"><table class="packing-table"><thead><tr><th>Item</th><th>Customer / order</th><th>Reserved</th><th>Checked good</th><th>Location</th></tr></thead><tbody>${allocation.rows.map(r=>`<tr><td dir="auto">${esc(o.lines.find(l=>l.id===r.lineId)?.title||'')}<small class="subtext">${esc(o.lines.find(l=>l.id===r.lineId)?.code||'')}</small></td><td>${esc(r.customer)}<small class="subtext">${esc(r.orderReference)}${!r.orderId?' · Labels only · not linked':''}</small></td><td>${r.reserved}</td><td>${o.status==='checked'?r.ready:'—'}</td><td>${esc(r.location||'Set location in customer order')}</td></tr>`).join('')||'<tr><td colspan="5">No clear customer match. Link an order below if these goods are for a customer.</td></tr>'}</tbody></table></div><details class="manual-order-link"><summary>Link a customer order</summary><p>Use this when the invoice names the item differently. Supplier must match. Shop location comes from the customer order.</p><form id="link-order-form" class="form-grid"><label>Invoice item<select name="lineId">${o.lines.map(l=>`<option value="${l.id}">${esc(l.title)}</option>`).join('')}</select></label><label>Customer order<select name="orderId" required><option value="">Choose customer order</option>${candidates.map(order=>`<option value="${order.id}">${esc(order.reference+' · '+order.customer+' · '+order.book)}</option>`).join('')}</select></label><label>Quantity for this customer<input type="number" name="reserved" min="1" value="1" required></label><button class="primary">Save link</button><p class="error" role="alert"></p></form></details><p class="hint">Unreserved units are for shop stock or await matching. A matched Lehmanns delivery email puts the book in the shop immediately. Check the actual contents here and review any differences.</p></div>`);window.recordDelete?.labels(o,allocation);$('#back-to-supplier').onclick=()=>openInvoice(id);$('#link-order-form').onsubmit=async e=>{e.preventDefault();try{const f=new FormData(e.target),order=orders.find(x=>x.id===f.get('orderId'));const row={id:'manual-'+Date.now(),lineId:f.get('lineId'),orderId:order.id,customer:order.customer,orderReference:order.reference,reserved:Number(f.get('reserved')),ready:0,location:order.location};await api('/api/invoice-allocations/'+id,{version:allocation.version,rows:[...allocation.rows,row],worker:invoiceWorker});await openInvoiceLabels(id);}catch(err){e.target.querySelector('.error').textContent=err.message;}};$('#print-invoice-labels').onclick=()=>{try{const labels=DeliveryModel.allocationLabels(o,allocation).filter(r=>countFor(r)>0);if(!count)return toast('No customer stickers. Link a customer order first.');if(count>500)return toast('Print at most 500 stickers at a time.');if(labels.some(r=>!pickupLocations.includes(r.location)))return toast('Set the shop location in the customer order before printing.');$('#print-area').innerHTML=labels.flatMap(r=>Array.from({length:countFor(r)},()=>customerSticker(r.title,r.customer,r.location))).join('');showPrintPreview();}catch(err){toast(err.message);}};}catch(err){toast(err.message);}}
+<div class="table-wrap"><table class="packing-table"><thead><tr><th>Item</th><th>Customer / order</th><th>Reserved</th><th>Checked good</th><th>Location</th></tr></thead><tbody>${allocation.rows.map(r=>`<tr><td dir="auto">${esc(bookTitle(r))}<small class="subtext">${esc(o.lines.find(l=>l.id===r.lineId)?.code||'')}</small></td><td>${esc(r.customer)}<small class="subtext">${esc(r.orderReference)}${!r.orderId?' · Labels only · not linked':''}</small></td><td>${r.reserved}</td><td>${o.status==='checked'?r.ready:'—'}</td><td>${pickupLocations.includes(r.location)?esc(r.location):countFor(r)?pickupSelect('','Sticker location for '+r.customer):'—'}</td></tr>`).join('')||'<tr><td colspan="5">No clear customer match. Link an order below if these goods are for a customer.</td></tr>'}</tbody></table></div><details class="manual-order-link"><summary>Link a customer order</summary><p>Use this when the invoice names the item differently. Supplier must match. Shop location comes from the customer order.</p><form id="link-order-form" class="form-grid"><label>Invoice item<select name="lineId">${o.lines.map(l=>`<option value="${l.id}">${esc(l.title)}</option>`).join('')}</select></label><label>Customer order<select name="orderId" required><option value="">Choose customer order</option>${candidates.map(order=>`<option value="${order.id}">${esc(order.reference+' · '+order.customer+' · '+order.book)}</option>`).join('')}</select></label><label>Quantity for this customer<input type="number" name="reserved" min="1" value="1" required></label><button class="primary">Save link</button><p class="error" role="alert"></p></form></details><p class="hint">Unreserved units are for shop stock or await matching. A matched Lehmanns delivery email puts the book in the shop immediately. Check the actual contents here and review any differences.</p></div>`);window.recordDelete?.labels(o,allocation);window.recordDelete?.invoice(o);$('#back-to-supplier').onclick=()=>openInvoice(id);$('#link-order-form').onsubmit=async e=>{e.preventDefault();try{const f=new FormData(e.target),order=orders.find(x=>x.id===f.get('orderId'));const row={id:'manual-'+Date.now(),lineId:f.get('lineId'),orderId:order.id,customer:order.customer,orderReference:order.reference,reserved:Number(f.get('reserved')),ready:0,location:order.location};await api('/api/invoice-allocations/'+id,{version:allocation.version,rows:[...allocation.rows,row],worker:invoiceWorker});await openInvoiceLabels(id);}catch(err){e.target.querySelector('.error').textContent=err.message;}};$('#print-invoice-labels').onclick=()=>{try{const labels=DeliveryModel.allocationLabels(o,allocation).map((r,i)=>({
+   ...r,title:bookTitle(r),location:document.querySelectorAll('.packing-table tbody tr')[i]?.querySelector('select[name="location"]')?.value||r.location
+ })).filter(r=>countFor(r)>0);if(!count)return toast('No customer stickers. Link a customer order first.');if(count>500)return toast('Print at most 500 stickers at a time.');if(labels.some(r=>!pickupLocations.includes(r.location)))return toast('Choose a location for each sticker in the customer list.');$('#print-area').innerHTML=labels.flatMap(r=>Array.from({length:countFor(r)},()=>customerSticker(r.title,r.customer,r.location))).join('');showPrintPreview();}catch(err){toast(err.message);}};}catch(err){toast(err.message);}}
 
 let printReturnDialogs=[];
 function showPrintPreview(){

@@ -442,6 +442,8 @@ body .order-detail .supplier-step small{margin-top:6px}
 
 @media screen {
   .delivery-desk{padding:20px;margin-bottom:20px}
+  .invoice-import-status{font-size:14px;line-height:1.5;color:var(--green);margin:6px 0}
+  .delivery-row .order-link{font-weight:700;font-size:17px;text-decoration:underline;text-underline-offset:4px}
   .delivery-heading,.delivery-tools,.delivery-nav,.check-guide{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
   .delivery-heading,.delivery-nav,.check-guide{justify-content:space-between}
   .delivery-heading h2,.delivery-steps h3,.check-guide h3{margin:0}

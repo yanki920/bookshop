@@ -31,6 +31,74 @@ function invoiceWarning(order) {
   return good<expected ? 'Invoice check found '+good+' of '+expected+' copies in good condition. Check the delivery before contacting the customer.' : '';
 }
 
+const brusselsDay=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Brussels',year:'numeric',month:'2-digit',day:'2-digit'});
+function orderedBy(order,day) {
+  const dates=[order.createdAt,order.orderedAt].filter(Boolean);
+  return dates.length>0&&dates.every(value=>{
+    const time=Date.parse(value);
+    return Number.isFinite(time)&&brusselsDay.format(time)<=day;
+  });
+}
+
+// The Gmail reconciler sets codes only on a verified single-book line.
+// Never fall back to its title, or reuse old evidence after an item edit.
+function verifiedCodes(order) {
+  const mail=order.lehmanns;
+  if (!mail?.codes||!mail.messageId||!/^LB\d+$/.test(mail.reference)||mail.lines||mail.codeHistory||
+      !Number.isFinite(Date.parse(mail.at))||
+      (order.history||[]).some(h=>Date.parse(h.at)>Date.parse(mail.at)&&
+        ['Order details updated','Order item code updated'].includes(h.text))) return null;
+  const sku=itemCode(mail.codes.sku);
+  if (sku&&itemCode(order.erplyCode)&&sku!==itemCode(order.erplyCode)) return null;
+  return {erplyCode:sku,isbn:String(mail.codes.barcode||'').replace(/^local:/,'')};
+}
+
+function reserveImportedBooks(invoice,orders,allocation,available) {
+  if (supplier(invoice.supplier)!=='lehmanns'||!/^\d{4}-\d{2}-\d{2}$/.test(invoice.invoiceDate)) return;
+  const groups=new Map();
+  for (const line of invoice.lines) {
+    const code=itemCode(line.code);
+    if (!code) continue;
+    if (!groups.has(code)) groups.set(code,{code,lines:[],candidates:[]});
+    groups.get(code).lines.push(line);
+  }
+  for (const order of orders) {
+    if (!eligible(order)||(order.productType||'book')!=='book'||supplier(order.supplier)!=='lehmanns'||
+        !orderedBy(order,invoice.invoiceDate)) continue;
+    const ref=order.lehmanns?.reference;
+    if (ref&&invoice.supplierReferences?.length&&!invoice.supplierReferences.includes(ref)) continue;
+    const need=available(order);
+    if (!need) continue;
+    const verified=verifiedCodes(order);
+    // These groups have codes and deliberately have no title.
+    const choices=[...groups.values()].filter(g=>matches(g,order)||(verified&&matches(g,verified)));
+    if (choices.length===1) choices[0].candidates.push({order,need});
+    else for (const group of choices) group.ambiguous=true;
+  }
+  for (const {lines,candidates,ambiguous} of groups.values()) {
+    // Identical codes can be split over several invoice rows. Decide whether
+    // there is enough for everyone before reserving any particular copy.
+    if (ambiguous||!candidates.length||
+        (candidates.length>1&&sum(candidates,'need')>sum(lines,'quantity'))) continue;
+    const rows=[];
+    let index=0;
+    for (const line of lines) {
+      let room=line.quantity;
+      while (room>0&&index<candidates.length) {
+        const candidate=candidates[index],order=candidate.order,reserved=Math.min(room,candidate.need);
+        rows.push({id:'linked-'+line.id+'-'+order.id,lineId:line.id,orderId:order.id,
+          customer:order.customer,orderReference:order.reference,reserved,ready:0,location:order.location||''});
+        room-=reserved;
+        candidate.need-=reserved;
+        if (!candidate.need) index++;
+      }
+    }
+    // The packing list accepts up to 200 reservations. Never save half
+    // of a competing group that would make the list impossible to print.
+    if (allocation.rows.length+rows.length<=200) allocation.rows.push(...rows);
+  }
+}
+
 function plan(invoice,existing,orders,others=[]) {
   orders=orders.filter(o=>!o.deleted);
   const allocation=copy(existing||{invoiceId:invoice.id,version:0,rows:[]});
@@ -54,7 +122,11 @@ function plan(invoice,existing,orders,others=[]) {
     },0);
     return Math.max(0,order.quantity-baseReceived(order)-checked-pending);
   }
-  if (invoice.status!=='checked') for (const line of invoice.lines) {
+  if (invoice.source==='lehmanns-gmail') {
+    // Persist even an empty result at import. Later views, staff links and
+    // removals must not generate unsaved reservations for other orders.
+    if (!existing&&invoice.status!=='checked') reserveImportedBooks(invoice,orders,allocation,available);
+  } else if (invoice.status!=='checked') for (const line of invoice.lines) {
     let room=line.quantity-sum(allocation.rows.filter(r=>r.lineId===line.id),'reserved');
     if (room<=0) continue;
     const candidates=orders.filter(o=>eligible(o)&&supplier(o.supplier)===supplier(invoice.supplier)&&
